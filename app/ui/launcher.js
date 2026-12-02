@@ -86,9 +86,29 @@
   }
   const userForApp = (u) => u && { id: u.id, name: u.name, displayName: u.displayName };
 
-  function show(view) {
-    for (const v of ['nogpu', 'loading', 'signin', 'home']) $(`view-${v}`).hidden = v !== view;
+  // Views: the Play tab shows loading/signin/home; Settings and Fast Flags have their own.
+  const VIEWS = ['nogpu', 'loading', 'signin', 'home', 'settings', 'fflags'];
+  const PLAY_VIEWS = ['loading', 'signin', 'home'];
+  let activeTab = 'play';
+  let playView = 'loading';
+  function render(view) {
+    for (const v of VIEWS) $(`view-${v}`).hidden = v !== view;
   }
+  function show(view) {
+    if (PLAY_VIEWS.includes(view)) {
+      playView = view;
+      if (activeTab !== 'play') return; // remember it; shown when the user goes back to Play
+    }
+    render(view);
+  }
+  function switchTab(tab) {
+    activeTab = tab;
+    for (const b of document.querySelectorAll('#nav .nav-item')) b.classList.toggle('active', b.dataset.tab === tab);
+    if (tab === 'play') render(playView);
+    else if (tab === 'settings') { render('settings'); loadSettings(); }
+    else if (tab === 'fflags') { render('fflags'); loadFlags(); }
+  }
+  for (const b of document.querySelectorAll('#nav .nav-item')) b.addEventListener('click', () => switchTab(b.dataset.tab));
   function alertBox(el, msg, warn = false) {
     el.hidden = !msg;
     el.textContent = msg || '';
@@ -96,8 +116,8 @@
   }
 
   // ---------------- WebGPU gate — Roblox Web requires a working (hardware) WebGPU adapter.
+  let gpuDesc = '';
   async function requireWebGPU() {
-    const chip = $('gpu-chip'), text = $('gpu-text');
     try {
       if (!navigator.gpu) throw { reason: 'WebGPU is not available in this browser build.', detail: 'navigator.gpu is missing' };
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
@@ -109,11 +129,10 @@
       }
       // Make sure a device (with the texture compression Roblox needs) can actually be created.
       try { await adapter.requestDevice(); } catch (e) { throw { reason: "Your GPU's WebGPU support couldn't be initialized.", detail: String(e.message || e) }; }
-      chip.classList.add('ok'); text.textContent = 'WebGPU on'; chip.title = `WebGPU adapter: ${desc}`;
+      gpuDesc = desc;
       api('gpu', { ok: true, adapter: desc }).catch(() => {});
       return true;
     } catch (e) {
-      chip.classList.add('bad'); text.textContent = 'WebGPU off'; chip.title = e.detail || 'WebGPU unavailable';
       $('nogpu-msg').textContent = e.reason || 'WebGPU is unavailable.';
       $('nogpu-detail').textContent = e.detail || '';
       show('nogpu');
@@ -305,13 +324,240 @@
     }
   }
 
+  // ---------------- Settings tab (config.json)
+  let settingsFields = [];
+  function settingInput(f, value) {
+    if (f.type === 'bool') {
+      const label = document.createElement('label');
+      label.className = 'switch';
+      label.innerHTML = '<input type="checkbox"><span></span>';
+      label.firstChild.checked = value === true;
+      label.firstChild.dataset.key = f.key;
+      return label;
+    }
+    let el;
+    if (f.type === 'select') {
+      el = document.createElement('select');
+      for (const [v, text] of f.options) { const o = document.createElement('option'); o.value = v; o.textContent = text; el.append(o); }
+      el.value = value;
+    } else if (f.type === 'number') {
+      el = document.createElement('input'); el.type = 'number'; el.min = f.min; el.max = f.max; el.step = 1; el.value = value;
+    } else {
+      el = document.createElement('textarea'); el.rows = 3; el.spellcheck = false; el.value = (value || []).join('\n');
+      el.placeholder = '--example-flag';
+    }
+    el.dataset.key = f.key;
+    return el;
+  }
+  const describeDefault = (f) => f.type === 'bool' ? (f.default ? 'On' : 'Off')
+    : f.type === 'select' ? (f.options.find(([v]) => v === f.default)?.[1] ?? f.default)
+    : f.type === 'list' ? (f.default.length ? f.default.join(' ') : 'none') : String(f.default);
+  function renderSettings(fields, useDefaults = false) {
+    const form = $('settings-form');
+    form.replaceChildren();
+    const groups = new Map();
+    for (const f of fields) {
+      if (!groups.has(f.group)) {
+        const g = document.createElement('div'); g.className = 'settings-group';
+        const h = document.createElement('h2'); h.textContent = f.group; g.append(h);
+        groups.set(f.group, g); form.append(g);
+      }
+      const row = document.createElement('div');
+      row.className = 'setting' + (f.type === 'list' ? ' wide' : '');
+      const text = document.createElement('div'); text.className = 'setting-text';
+      const lab = document.createElement('div'); lab.className = 'setting-label'; lab.textContent = f.label; text.append(lab);
+      if (f.help) { const h = document.createElement('div'); h.className = 'setting-help'; h.textContent = f.help; text.append(h); }
+      const d = document.createElement('div'); d.className = 'setting-default'; d.textContent = `Default: ${describeDefault(f)}`; text.append(d);
+      row.append(text, settingInput(f, useDefaults ? f.default : f.value));
+      groups.get(f.group).append(row);
+    }
+  }
+  function collectSettings() {
+    const values = {};
+    for (const f of settingsFields) {
+      const el = $('settings-form').querySelector(`[data-key="${f.key}"]`);
+      if (!el) continue;
+      values[f.key] = f.type === 'bool' ? el.checked : f.type === 'number' ? Number(el.value) : f.type === 'list' ? el.value.split('\n') : el.value;
+    }
+    return values;
+  }
+  async function loadSettings() {
+    alertBox($('settings-alert'), '');
+    const r = await api('config-get').catch(() => null);
+    if (!r) return alertBox($('settings-alert'), "Couldn't load the settings.");
+    settingsFields = r.fields;
+    renderSettings(settingsFields);
+    if (r.restartNeeded) { alertBox($('settings-alert'), 'Saved changes are waiting for a restart.', true); }
+  }
+  async function saveSettings() {
+    const r = await api('config-set', { values: collectSettings() }).catch((e) => ({ errors: [e.message] }));
+    if (r.errors) { alertBox($('settings-alert'), r.errors.join(' · ')); return false; }
+    return true;
+  }
+  $('settings-save').addEventListener('click', async () => {
+    if (!(await saveSettings())) return;
+    await loadSettings();
+    const box = $('settings-alert');
+    alertBox(box, 'Saved. Restart Roblox Web to apply the changes.', true);
+  });
+  $('settings-restart').addEventListener('click', async () => {
+    if (!(await saveSettings())) return;
+    const box = $('settings-alert');
+    alertBox(box, 'Saved. Restarting Roblox Web…');
+    box.classList.add('ok');
+    api('restart', {}).catch(() => {});
+  });
+  $('settings-reset').addEventListener('click', () => {
+    renderSettings(settingsFields, true);
+    alertBox($('settings-alert'), 'Defaults filled in. Press Save to keep them.', true);
+  });
+
+  // ---------------- Fast Flags tab
+  let ffDefaults = null;   // { name: value } live from Roblox
+  let ffOverrides = {};    // { name: value } saved in the app folder
+  let ffPlatform = 'WindowsWebClientApp';
+  const ffIsBool = (n) => /^(?:[DS]?FFlag)/.test(n);
+  const ffIsInt = (n) => /^(?:[DS]?F(?:Int|Log))/.test(n);
+  const FF_NAME = /^(?:[DS]?F(?:Flag|Int|String|Log))[A-Za-z0-9_]{1,200}$/;
+  const ffEffective = (n) => (n in ffOverrides ? ffOverrides[n] : ffDefaults?.[n]);
+
+  async function loadFlags() {
+    if (ffDefaults) { renderOverrides(); renderResults(); return; }
+    alertBox($('ff-alert'), '');
+    const saved = await api('fflags-get').catch(() => ({ overrides: {} }));
+    ffOverrides = saved.overrides || {};
+    ffPlatform = saved.platform || ffPlatform;
+    $('ff-source').textContent = `clientsettingscdn.roblox.com · ${ffPlatform}`;
+    renderOverrides();
+    try {
+      const r = await fetch(`https://clientsettingscdn.roblox.com/v2/settings/application/${ffPlatform}`);
+      const j = await r.json();
+      ffDefaults = j.applicationSettings || {};
+      $('ff-total').textContent = Object.keys(ffDefaults).length.toLocaleString();
+      $('ff-search').placeholder = `Search ${Object.keys(ffDefaults).length.toLocaleString()} flags by name or value…`;
+    } catch (e) {
+      ffDefaults = {};
+      alertBox($('ff-alert'), `Couldn't load Roblox's flag list (${e.message}). You can still add overrides by name.`, true);
+    }
+    renderOverrides();
+    renderResults();
+  }
+
+  async function saveFlags() {
+    const r = await api('fflags-set', { overrides: ffOverrides }).catch((e) => ({ error: e.message }));
+    if (r.error) alertBox($('ff-alert'), r.error);
+    else alertBox($('ff-alert'), '');
+    $('dbg-fflags').textContent = `FFlags ${Object.keys(ffOverrides).length} override${Object.keys(ffOverrides).length === 1 ? '' : 's'}`;
+    renderOverrides();
+    renderResults(false);
+  }
+
+  function setFlag(name, value) {
+    const def = ffDefaults?.[name];
+    if (def !== undefined && String(value).toLowerCase() === String(def).toLowerCase()) delete ffOverrides[name];
+    else ffOverrides[name] = String(value);
+    saveFlags();
+  }
+
+  function flagRow(name) {
+    const row = document.createElement('div');
+    row.className = 'ff-row' + (name in ffOverrides ? ' overridden' : '');
+    const n = document.createElement('div'); n.className = 'ff-name'; n.textContent = name; n.title = name;
+    const d = document.createElement('div'); d.className = 'ff-default';
+    const def = ffDefaults?.[name];
+    d.textContent = def === undefined ? 'not in Roblox list' : `default ${def}`;
+    d.title = def === undefined ? '' : String(def);
+    row.append(n, d);
+    const value = ffEffective(name);
+    if (ffIsBool(name)) {
+      const sw = document.createElement('label'); sw.className = 'switch';
+      sw.innerHTML = '<input type="checkbox"><span></span>';
+      sw.firstChild.checked = String(value).toLowerCase() === 'true';
+      sw.firstChild.addEventListener('change', (e) => setFlag(name, e.target.checked ? 'True' : 'False'));
+      row.append(sw);
+    } else {
+      const inp = document.createElement('input');
+      inp.className = 'ff-value'; inp.spellcheck = false; inp.value = value ?? '';
+      const commit = () => {
+        const v = inp.value.trim();
+        if (ffIsInt(name) && !/^-?\d+$/.test(v)) { alertBox($('ff-alert'), `${name} needs a whole number.`); inp.value = ffEffective(name) ?? ''; return; }
+        if (v !== String(ffEffective(name) ?? '')) setFlag(name, v);
+      };
+      inp.addEventListener('change', commit);
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
+      row.append(inp);
+    }
+    if (name in ffOverrides) {
+      const reset = document.createElement('button');
+      reset.className = 'btn btn-secondary ff-reset'; reset.type = 'button'; reset.textContent = 'Reset';
+      reset.title = 'Remove the override (use Roblox’s value)';
+      reset.addEventListener('click', () => { delete ffOverrides[name]; saveFlags(); });
+      row.append(reset);
+    }
+    return row;
+  }
+
+  function renderOverrides() {
+    const names = Object.keys(ffOverrides).sort();
+    $('ff-override-count').textContent = names.length;
+    $('ff-overrides-empty').hidden = names.length > 0;
+    $('ff-overrides').replaceChildren(...names.map(flagRow));
+  }
+
+  const FF_MAX = 150;
+  function renderResults() {
+    const box = $('ff-results');
+    if (!ffDefaults) return;
+    const q = $('ff-search').value.trim().toLowerCase();
+    if (!q) { box.replaceChildren(); $('ff-results-more').textContent = 'Type to search. Only matching flags are listed.'; return; }
+    const matches = Object.keys(ffDefaults).filter((n) => n.toLowerCase().includes(q) || String(ffDefaults[n]).toLowerCase() === q).sort();
+    box.replaceChildren(...matches.slice(0, FF_MAX).map(flagRow));
+    $('ff-results-more').textContent = matches.length === 0 ? 'No flags match.'
+      : matches.length > FF_MAX ? `Showing ${FF_MAX} of ${matches.length.toLocaleString()} matches. Refine your search to see more.`
+      : `${matches.length.toLocaleString()} match${matches.length === 1 ? '' : 'es'}.`;
+  }
+  let ffSearchTimer = null;
+  $('ff-search').addEventListener('input', () => { clearTimeout(ffSearchTimer); ffSearchTimer = setTimeout(renderResults, 150); });
+
+  $('ff-add-btn').addEventListener('click', () => {
+    const name = $('ff-add-name').value.trim();
+    let value = $('ff-add-value').value.trim();
+    if (!FF_NAME.test(name)) return alertBox($('ff-alert'), 'Flag names start with FFlag, DFFlag, FInt, DFInt, FString, DFString, FLog or DFLog.');
+    if (ffIsBool(name)) {
+      if (!value) value = 'True';
+      if (!/^(true|false)$/i.test(value)) return alertBox($('ff-alert'), `${name} is a true/false flag: use True or False.`);
+      value = /^true$/i.test(value) ? 'True' : 'False';
+    } else if (ffIsInt(name) && !/^-?\d+$/.test(value)) return alertBox($('ff-alert'), `${name} needs a whole number.`);
+    ffOverrides[name] = value;
+    $('ff-add-name').value = ''; $('ff-add-value').value = '';
+    saveFlags();
+  });
+
+  // ---------------- debug bar
+  function renderDebug(info) {
+    const d = info.debug || {};
+    const set = (id, text, title, cls) => { const el = $(id); el.textContent = text || ''; if (title) el.title = title; el.className = 'dbg' + (cls ? ' ' + cls : ''); };
+    if (info.chromium) set('dbg-chromium', `Chromium ${info.chromium.version} r${info.chromium.revision}`, `Chromium ${info.chromium.version} (revision ${info.chromium.revision}, ${info.chromium.channel || 'stable'})`);
+    set('dbg-display', d.display);
+    set('dbg-gpu', gpuDesc ? `WebGPU ${gpuDesc}` : '', 'WebGPU adapter', 'good');
+    if (d.patches) {
+      const active = d.patches.filter((p) => p.status === 'active').length;
+      const skipped = d.patches.filter((p) => p.status === 'skipped').length;
+      set('dbg-patches', `Patches ${active}/${d.patches.length}`, d.patches.map((p) => `${p.status.toUpperCase()}  ${p.what}`).join('\n'), skipped ? 'warn' : '');
+    }
+    set('dbg-identity', info.spoofWindows ? 'Chrome · Windows' : 'Chromium · Linux', 'Identity presented to Roblox');
+    set('dbg-fflags', `FFlags ${d.fflagOverrides ?? 0} override${d.fflagOverrides === 1 ? '' : 's'}`);
+    set('dbg-system', d.os ? `${d.os} · ${d.ram}` : '', d.cpu);
+    set('dbg-app', d.app ? `App ${d.app} · Node ${d.node} · PID ${d.pid}` : '', d.profile ? `Profile ${d.profile}` : '');
+  }
+
   // ---------------- boot
   (async () => {
     // WebGPU is mandatory: if it's missing, show the blocking screen and never continue.
     if (!(await requireWebGPU())) return;
+    $('nav').hidden = false;
     const info = await api('info').catch(() => ({}));
-    if (info.chromium) $('footer-chromium').textContent = `Chromium ${info.chromium.version || ''} (r${info.chromium.revision})`;
-    $('footer-spoof').hidden = $('footer-spoof-text').hidden = !info.spoofWindows;
+    renderDebug(info);
     renderRecent(info.recent || []);
     if (info.lastPlaceId) { $('place-input').value = info.lastPlaceId; lookup(info.lastPlaceId); }
     await checkSession();

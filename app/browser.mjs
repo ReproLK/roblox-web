@@ -61,6 +61,21 @@ export function userAgentOverride(chromiumInfo) {
   };
 }
 
+// Hosts that only Chromium itself talks to (component/dictionary downloads, time, updates,
+// safe browsing, optimisation hints, autofill, metrics). Roblox never uses these.
+export const CHROMIUM_INFRA_HOSTS = [
+  '*.gvt1.com',
+  'clients1.google.com', 'clients2.google.com', 'clients4.google.com', 'clients6.google.com',
+  'update.googleapis.com', 'edgedl.me.gvt1.com', 'dl.google.com',
+  'safebrowsing.googleapis.com', 'sb-ssl.google.com',
+  'optimizationguide-pa.googleapis.com', 'content-autofill.googleapis.com',
+  'clientservices.googleapis.com', 'android.clients.google.com',
+  'mtalk.google.com', 'alt1-mtalk.google.com', 'gcm.googleapis.com',
+  'chromewebstore.googleapis.com', 'chrome.google.com',
+  'translate.googleapis.com', 'translate-pa.googleapis.com',
+  'beacons.gcp.gvt2.com', 'beacons.gvt2.com', '*.gvt2.com',
+];
+
 /** Full Chromium command line. */
 export function chromiumArgs({ profileDir, appUrl, useX11, config, chromiumInfo }) {
   const wayland = !useX11;
@@ -102,7 +117,18 @@ export function chromiumArgs({ profileDir, appUrl, useX11, config, chromiumInfo 
     // Vulkan compositing only works on X11 (Chromium rejects it under native Wayland).
     ...(wayland ? [] : ['--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan']),
     ...(config.enableUnsafeWebGpu ? ['--enable-unsafe-webgpu'] : []),
-    '--disable-features=Translate,OptimizationHints,AutofillServerCommunication,PrivacySandboxSettings4,ChromeWhatsNewUI,DesktopPWAsLinkCapturing',
+    // One --disable-features list (Chromium only honours the last one given):
+    //  - BackForwardCache: the app has no Back button, so never keep an old game page (2-3 GB)
+    //    alive in memory after switching games.
+    //  - SpareRendererForSitePerProcess: don't keep an idle pre-started page process around.
+    //  - NetworkTimeServiceQuerying: no time requests to clients2.google.com.
+    //  - AimEnabled: no Google "AI mode" eligibility request (www.google.com/async/folae).
+    //  - PreconnectToSearch, SearchEnginePreconnect2: no warm-up connection to the default
+    //    search engine (www.google.com).
+    '--disable-features=Translate,OptimizationHints,AutofillServerCommunication,PrivacySandboxSettings4,ChromeWhatsNewUI,DesktopPWAsLinkCapturing,BackForwardCache,SpareRendererForSitePerProcess,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,SearchEnginePreconnect2',
+    // Safety net: Chromium's own download/update/telemetry hosts can't even be looked up. None of
+    // them are used by Roblox's pages, so only Chromium's background traffic is affected.
+    `--host-resolver-rules=${CHROMIUM_INFRA_HOSTS.map((h) => `MAP ${h} ~NOTFOUND`).join(', ')}`,
     ...(wayland ? ['--ozone-platform=wayland', '--enable-wayland-ime'] : ['--ozone-platform=x11']),
     ...(config.extraChromiumFlags ?? []),
   ];

@@ -13,11 +13,12 @@
       <img src="/__rbxweb/assets/icon.svg" alt="" class="brand-logo">
       <span class="brand-name">ROBLOX <b>WEB</b></span>
     </div>
-    <nav class="nav">
-      <span class="nav-item active">Play</span>
+    <nav class="nav" id="nav" hidden>
+      <button class="nav-item active" data-tab="play">Play</button>
+      <button class="nav-item" data-tab="settings">Settings</button>
+      <button class="nav-item" data-tab="fflags">Fast Flags</button>
     </nav>
     <div class="topbar-right">
-      <div id="gpu-chip" class="chip" title="WebGPU status"><span class="dot"></span><span id="gpu-text">WebGPU…</span></div>
       <div id="top-user" class="top-user" hidden>
         <span class="robux" id="top-robux" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><rect x="8.5" y="8.5" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2.4"/></svg><span id="top-robux-n"></span></span>
         <img id="top-avatar" alt="">
@@ -125,14 +126,57 @@
         </div>
       </div>
     </section>
+    <!-- Settings -->
+    <section id="view-settings" class="view" hidden>
+      <div class="page-head">
+        <h1>Settings</h1>
+        <p class="muted">Saved to <code>config.json</code> in the app folder. Changes apply the next time Roblox Web starts.</p>
+      </div>
+      <div id="settings-alert" class="alert" hidden></div>
+      <form id="settings-form" class="settings-form" autocomplete="off"></form>
+      <div class="settings-actions">
+        <button id="settings-reset" class="btn btn-secondary btn-sm" type="button">Reset to defaults</button>
+        <span class="spacer"></span>
+        <button id="settings-save" class="btn btn-secondary btn-sm" type="button">Save</button>
+        <button id="settings-restart" class="btn btn-primary btn-sm" type="button">Save &amp; restart</button>
+      </div>
+    </section>
+
+    <!-- Fast Flags -->
+    <section id="view-fflags" class="view" hidden>
+      <div class="page-head">
+        <h1>Fast Flags</h1>
+        <p class="muted">Override the web player's Fast Flags. Default values come live from Roblox (<code id="ff-source">…</code>). Overrides are saved in the app folder and apply the next time you join a game.</p>
+      </div>
+      <div id="ff-alert" class="alert" hidden></div>
+      <div class="card">
+        <h2>Overrides <span class="count" id="ff-override-count">0</span></h2>
+        <div id="ff-overrides" class="ff-list"></div>
+        <p id="ff-overrides-empty" class="muted small">No overrides yet. Search below and change a value, or add a flag by name.</p>
+        <div class="ff-add">
+          <input id="ff-add-name" spellcheck="false" placeholder="Flag name, e.g. FFlagExample">
+          <input id="ff-add-value" spellcheck="false" placeholder="Value">
+          <button id="ff-add-btn" class="btn btn-secondary btn-sm" type="button">Add override</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>All flags <span class="count" id="ff-total">…</span></h2>
+        <input id="ff-search" type="search" spellcheck="false" placeholder="Search flags by name or value…">
+        <div id="ff-results" class="ff-list"></div>
+        <p id="ff-results-more" class="muted small"></p>
+      </div>
+    </section>
   </main>
 
-  <footer class="footer">
-    <span id="footer-chromium">Chromium</span>
-    <span>·</span>
-    <span>Fresh profile every launch — cleared on exit</span>
-    <span id="footer-spoof" hidden>·</span>
-    <span id="footer-spoof-text" hidden>Web Play mode: Windows</span>
+  <footer class="footer" id="debugbar">
+    <span class="dbg" id="dbg-chromium" title="Chromium build">Chromium …</span>
+    <span class="dbg" id="dbg-display" title="Display backend"></span>
+    <span class="dbg" id="dbg-gpu" title="WebGPU adapter"></span>
+    <span class="dbg" id="dbg-patches" title="Chromium patches"></span>
+    <span class="dbg" id="dbg-identity" title="Identity presented to Roblox"></span>
+    <span class="dbg" id="dbg-fflags" title="Fast Flag overrides"></span>
+    <span class="dbg" id="dbg-system" title="System"></span>
+    <span class="dbg" id="dbg-app" title="App version"></span>
   </footer>
 
   <script src="/__rbxweb/launcher.js"></script>

@@ -51,6 +51,26 @@ const DEFAULT_CONFIG = {
   extraChromiumFlags: [],
 };
 
+// What the launcher's Settings tab can edit (saved to config.json; applies on the next start).
+const SETTINGS_SCHEMA = [
+  { key: 'spoofWindows', type: 'bool', group: 'Identity', label: 'Present as Chrome on Windows',
+    help: 'Roblox only allows Web Play on Windows, macOS and Android. Turning this off reports Linux, which Roblox may block.' },
+  { key: 'linuxDisplay', type: 'select', group: 'Display', label: 'Display backend',
+    options: [['x11', 'X11 / XWayland (recommended)'], ['wayland', 'Native Wayland']],
+    help: 'X11 lets the app set the window icon and title. Native Wayland Chromium has no window icon.' },
+  { key: 'windowWidth', type: 'number', group: 'Display', label: 'Window width', min: 640, max: 7680 },
+  { key: 'windowHeight', type: 'number', group: 'Display', label: 'Window height', min: 480, max: 4320 },
+  { key: 'patchPointerLockNotice', type: 'bool', group: 'Chromium patches', label: 'Hide "To show your cursor, press Esc"' },
+  { key: 'patchFullscreenNotice', type: 'bool', group: 'Chromium patches', label: 'Hide "Press Esc to exit full screen"' },
+  { key: 'patchEscapeKey', type: 'bool', group: 'Chromium patches', label: 'Send Esc to the game',
+    help: "Roblox's Esc menu works in fullscreen; leave fullscreen with F11 or Roblox's settings." },
+  { key: 'keepRunningInBackground', type: 'bool', group: 'Performance', label: 'Full speed while the window is in the background' },
+  { key: 'enableUnsafeWebGpu', type: 'bool', group: 'Performance', label: 'Experimental WebGPU features',
+    help: 'Not needed for WebGPU. Exposes experimental features that pages can see.' },
+  { key: 'extraChromiumFlags', type: 'list', group: 'Advanced', label: 'Extra Chromium flags',
+    help: 'One per line, each starting with --.' },
+];
+
 const log = (...a) => console.log('[roblox-web]', ...a);
 const dbg = (...a) => DEBUG && console.log('[debug]', ...a);
 
@@ -85,6 +105,39 @@ function loadConfig() {
   }
 }
 
+const CONFIG_FILE = path.join(ROOT, 'config.json');
+
+/** The config as currently saved on disk (may differ from the running one until a restart). */
+function readSavedConfig() {
+  return { ...DEFAULT_CONFIG, ...readJson(CONFIG_FILE, {}) };
+}
+
+/** Validates launcher input against SETTINGS_SCHEMA and writes only non-default values. */
+function saveConfig(values) {
+  const fileValues = readJson(CONFIG_FILE, {});
+  const errors = [];
+  for (const f of SETTINGS_SCHEMA) {
+    if (!(f.key in (values ?? {}))) continue;
+    let v = values[f.key];
+    if (f.type === 'bool') v = v === true;
+    else if (f.type === 'select') { if (!f.options.some(([o]) => o === v)) { errors.push(`${f.label}: invalid choice`); continue; } }
+    else if (f.type === 'number') {
+      v = Number(v);
+      if (!Number.isInteger(v) || v < f.min || v > f.max) { errors.push(`${f.label}: must be a whole number from ${f.min} to ${f.max}`); continue; }
+    } else if (f.type === 'list') {
+      v = (Array.isArray(v) ? v : String(v ?? '').split('\n')).map((x) => String(x).trim()).filter(Boolean);
+      const bad = v.filter((x) => !x.startsWith('--') || /[\0\n]/.test(x));
+      if (bad.length || v.length > 50) { errors.push(`${f.label}: each line must start with --`); continue; }
+    }
+    if (JSON.stringify(v) === JSON.stringify(DEFAULT_CONFIG[f.key])) delete fileValues[f.key];
+    else fileValues[f.key] = v;
+  }
+  if (errors.length) return { errors };
+  if (Object.keys(fileValues).length) fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileValues, null, 2) + '\n');
+  else fs.rmSync(CONFIG_FILE, { force: true });
+  return { ok: true };
+}
+
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
@@ -110,6 +163,26 @@ const storageFile = path.join(DATA, 'roblox-storage.json');
 const VOLATILE_KEYS = new Set(['roblox-webclient-active-tab-v1', 'rbxPerfDeviceId.v1', 'rbxDeviceProbe.v1', 'rbxPerfSamples.v1']);
 const isVolatileKey = (k) => VOLATILE_KEYS.has(k) || k.startsWith('rbx.sessionExit.');
 let savedStorage = readJson(storageFile, {}); // { key: value } restored into each fresh profile
+
+// Fast Flag overrides for the web player, merged into Roblox's flag response
+// (clientsettingscdn.roblox.com/v2/settings/application/<platform>WebClientApp) when a game loads.
+const fflagsFile = path.join(DATA, 'fflags.json');
+let fflagOverrides = readJson(fflagsFile, {});
+const FFLAG_URL_RE = /^https:\/\/clientsettingscdn\.roblox\.com\/v2\/settings\/application\/[A-Za-z]*WebClientApp(?:[/?]|$)/;
+const FFLAG_NAME_RE = /^(?:[DS]?F(?:Flag|Int|String|Log)|FFlag)[A-Za-z0-9_]{1,200}$/;
+let patchStatus = []; // [{ id, what, status }] for the debug bar
+
+function gitVersion() {
+  try {
+    const head = fs.readFileSync(path.join(ROOT, '.git', 'HEAD'), 'utf8').trim();
+    if (!head.startsWith('ref: ')) return head.slice(0, 7);
+    const ref = head.slice(5);
+    try { return fs.readFileSync(path.join(ROOT, '.git', ref), 'utf8').trim().slice(0, 7); } catch {}
+    const packed = fs.readFileSync(path.join(ROOT, '.git', 'packed-refs'), 'utf8');
+    const line = packed.split('\n').find((l) => l.endsWith(' ' + ref));
+    return line ? line.slice(0, 7) : 'unknown';
+  } catch { return 'unknown'; }
+}
 
 let cookie = vault.load();          // decrypted .ROBLOSECURITY (in memory only)
 let currentUser = null;             // last validated user
@@ -261,7 +334,52 @@ async function handleApi(route, method, body) {
         spoofWindows: config.spoofWindows,
         lastPlaceId: prefs.lastPlaceId ?? '',
         recent: prefs.recent ?? [],
+        debug: {
+          app: gitVersion(),
+          node: process.version,
+          display: useX11 ? 'X11 (XWayland)' : 'Wayland',
+          patches: patchStatus,
+          fflagOverrides: Object.keys(fflagOverrides).length,
+          profile: profileDir ? path.basename(profileDir) : null,
+          os: `${os.type()} ${os.release()}`,
+          cpu: `${os.cpus()[0]?.model ?? 'unknown'} (${os.cpus().length} threads)`,
+          ram: `${Math.round(os.totalmem() / 1073741824)} GB`,
+          pid: process.pid,
+        },
       };
+
+    case 'config-get': {
+      const saved = readSavedConfig();
+      return {
+        fields: SETTINGS_SCHEMA.map((f) => ({ ...f, value: saved[f.key], default: DEFAULT_CONFIG[f.key] })),
+        restartNeeded: SETTINGS_SCHEMA.some((f) => JSON.stringify(saved[f.key]) !== JSON.stringify(config[f.key])),
+      };
+    }
+
+    case 'config-set':
+      return saveConfig(body?.values);
+
+    case 'restart':
+      log('Restarting (settings changed).');
+      setTimeout(restartApp, 150);
+      return { ok: true };
+
+    case 'fflags-get':
+      return { overrides: fflagOverrides, platform: config.spoofWindows ? 'WindowsWebClientApp' : 'WebClientApp' };
+
+    case 'fflags-set': {
+      const next = {};
+      for (const [k, v] of Object.entries(body?.overrides ?? {})) {
+        if (!FFLAG_NAME_RE.test(k)) return { error: `"${k}" isn't a valid Fast Flag name.` };
+        const val = String(v ?? '');
+        if (val.length > 4000) return { error: `${k}: value too long.` };
+        next[k] = val;
+      }
+      fflagOverrides = next;
+      fs.writeFileSync(fflagsFile, JSON.stringify(next, null, 2));
+      log(`Fast Flag overrides saved (${Object.keys(next).length}); they apply on the next game join.`);
+      return { ok: true, count: Object.keys(next).length };
+    }
 
     case 'session':
       // Put the saved cookie into the browser; the launcher then checks it with Roblox.
@@ -358,6 +476,21 @@ function startJoin(launch, place) {
   return { ok: true, label };
 }
 
+// Relaunch the app (used after changing settings): start a new copy that waits for this one to
+// release the single-instance socket, then shut this one down.
+function restartApp() {
+  try {
+    spawn(process.execPath, [path.join(ROOT, 'app', 'main.mjs')], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, RBXWEB_RESTART: '1' },
+    }).unref();
+  } catch (e) {
+    log(`Couldn't relaunch: ${e.message}`);
+  }
+  shutdown(0);
+}
+
 // ---------------------------------------------------------------- single instance
 // Only one copy runs. The first copy claims an abstract unix socket (no file on disk) the moment it
 // starts, before the Chromium update check, so a launch during a long download can't start a second
@@ -444,8 +577,40 @@ function launcherMayUse(params, sessionId) {
   return (lastUrl.get(sessionId) ?? '').startsWith(APP_PREFIX); // the launcher page is what's showing
 }
 
+// Merges the Fast Flag overrides into Roblox's flag response for the game page. The launcher's own
+// fetch of the flag list (for the Fast Flags tab) is left untouched so it shows Roblox's defaults.
+async function onFlagsRequest(params, sessionId) {
+  const { requestId } = params;
+  const pass = () => cdp.send('Fetch.continueRequest', { requestId }, sessionId).catch(() => {});
+  if (params.responseStatusCode === undefined) {
+    const fromLauncher = (lastUrl.get(sessionId) ?? '').startsWith(APP_PREFIX);
+    if (!Object.keys(fflagOverrides).length || fromLauncher) return pass();
+    return cdp.send('Fetch.continueRequest', { requestId, interceptResponse: true }, sessionId).catch(() => {});
+  }
+  const passResponse = () => cdp.send('Fetch.continueResponse', { requestId }, sessionId).catch(pass);
+  if (params.responseStatusCode !== 200) return passResponse();
+  try {
+    const { body, base64Encoded } = await cdp.send('Fetch.getResponseBody', { requestId }, sessionId);
+    const json = JSON.parse(base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body);
+    if (!json || typeof json.applicationSettings !== 'object') return passResponse();
+    for (const [k, v] of Object.entries(fflagOverrides)) json.applicationSettings[k] = String(v);
+    const headers = (params.responseHeaders ?? []).filter((h) => !/^(content-length|content-encoding)$/i.test(h.name));
+    await cdp.send('Fetch.fulfillRequest', {
+      requestId,
+      responseCode: 200,
+      responseHeaders: headers,
+      body: Buffer.from(JSON.stringify(json)).toString('base64'),
+    }, sessionId);
+    log(`Applied ${Object.keys(fflagOverrides).length} Fast Flag override(s) to the web player.`);
+  } catch (e) {
+    dbg('fflag merge failed', e.message);
+    passResponse();
+  }
+}
+
 async function onRequestPaused(params, sessionId) {
   const { requestId, request } = params;
+  if (FFLAG_URL_RE.test(request.url)) return onFlagsRequest(params, sessionId);
   if (!launcherMayUse(params, sessionId)) {
     return cdp.send('Fetch.continueRequest', { requestId }, sessionId).catch(() => {});
   }
@@ -536,7 +701,12 @@ async function setupTarget({ sessionId, targetInfo, waitingForDebugger }) {
   try {
     if (type === 'page') {
       if (!mainSession) { mainSession = sessionId; mainTargetId = targetInfo.targetId; }
-      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: `${APP_PREFIX}*`, requestStage: 'Request' }] }, sessionId);
+      await cdp.send('Fetch.enable', {
+        patterns: [
+          { urlPattern: `${APP_PREFIX}*`, requestStage: 'Request' },
+          { urlPattern: 'https://clientsettingscdn.roblox.com/v2/settings/application/*', requestStage: 'Request' },
+        ],
+      }, sessionId);
       await cdp.send('Page.enable', {}, sessionId).catch(() => {});
       if (!useX11) await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: WAYLAND_TITLE_SCRIPT }, sessionId).catch(() => {});
       const restore = storageRestoreScript();
@@ -579,13 +749,16 @@ function applyChromiumPatches() {
   delete state.pointerLockPatch; // older format
   const stored = state.patches?.revision === chromiumInfo.revision ? state.patches.items ?? {} : {};
   const items = {};
+  patchStatus = [];
   for (const p of PATCHES) {
     const known = stored[p.id] ?? null;
     if (!config[p.config]) {
       if (known && p.undo(chromiumInfo.binary, known)) log(`Chromium patch removed (${p.config} is off): ${p.what}`);
+      patchStatus.push({ id: p.id, what: p.what, status: 'off' });
       continue;
     }
     const r = p.apply(chromiumInfo.binary, known);
+    patchStatus.push({ id: p.id, what: p.what, status: r.status === 'skipped' ? 'skipped' : 'active' });
     if (r.status === 'patched' || r.status === 'already') {
       const { status, detail, ...where } = r;
       items[p.id] = where;
@@ -606,7 +779,13 @@ async function main() {
     process.exit(0);
   }
   if (!PREPARE_ONLY) {
-    const claimed = await claimInstance();
+    let claimed = await claimInstance();
+    // After a restart the previous copy may still be closing: wait for it to release the socket.
+    for (let i = 0; claimed === null && process.env.RBXWEB_RESTART && i < 75; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      claimed = await claimInstance();
+    }
+    delete process.env.RBXWEB_RESTART;
     if (claimed === null) {
       const ok = await handOffToRunningInstance();
       console.log(ok ? '[roblox-web] Already running; handed the request to the open window.' : '[roblox-web] Another copy is starting up; try again in a moment.');
@@ -631,6 +810,16 @@ async function main() {
   const sysTmp = process.env.XDG_RUNTIME_DIR || os.tmpdir();
   scratchDir = path.join(sysTmp, `rbxw-${crypto.randomBytes(6).toString('hex')}`);
   await fsp.mkdir(scratchDir, { recursive: true, mode: 0o700 });
+  // Pre-set Chromium settings in the fresh profile so the only traffic is the update check and
+  // Roblox: spellcheck off (otherwise it downloads a dictionary from Google) and "Preload pages"
+  // off (no predictive DNS lookups/connections, e.g. to the default search engine).
+  await fsp.mkdir(path.join(profileDir, 'Default'), { recursive: true, mode: 0o700 });
+  await fsp.writeFile(path.join(profileDir, 'Default', 'Preferences'), JSON.stringify({
+    net: { network_prediction_options: 2 },
+    browser: { enable_spellchecking: false },
+    spellcheck: { dictionaries: [], dictionary: '', use_spelling_service: false },
+    translate: { enabled: false },
+  }), { mode: 0o600 });
 
   // Which display backend Chromium uses: X11 (XWayland on Wayland desktops) unless configured
   // otherwise or no X server is available.

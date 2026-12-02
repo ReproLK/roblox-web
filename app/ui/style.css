@@ -182,3 +182,64 @@ input:focus, textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3p
 .nogpu-card h1 { margin: 4px 0 0; font-size: 26px; }
 .nogpu-card p { margin: 0; }
 .nogpu-detail { color: #6f727c; font-family: ui-monospace, monospace; word-break: break-word; }
+
+/* ---------- tabs ---------- */
+.nav-item { background: none; border: 0; font: inherit; font-weight: 700; cursor: pointer; }
+.nav-item:hover { color: var(--text); background: var(--surface-2); }
+
+/* ---------- page header ---------- */
+.page-head { margin-bottom: 20px; }
+.page-head h1 { margin: 0 0 6px; font-size: 28px; }
+.page-head p { margin: 0; font-size: 14px; }
+.count { font-size: 13px; font-weight: 700; color: var(--muted); background: var(--surface-3); border-radius: 999px; padding: 2px 9px; margin-left: 6px; vertical-align: middle; }
+
+/* ---------- settings ---------- */
+.settings-form { display: flex; flex-direction: column; gap: 16px; }
+.settings-group { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 20px; }
+.settings-group h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 0 4px; }
+.setting { display: flex; align-items: center; gap: 16px; padding: 12px 0; border-top: 1px solid var(--border); }
+.settings-group h2 + .setting { border-top: 0; }
+.setting-text { flex: 1; min-width: 0; }
+.setting-label { font-weight: 700; }
+.setting-help { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.setting-default { font-size: 12px; color: #6f727c; margin-top: 2px; }
+.setting input[type=number], .setting select { width: 190px; }
+.setting textarea { width: 100%; min-height: 70px; }
+.setting.wide { flex-direction: column; align-items: stretch; }
+select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.settings-actions { display: flex; gap: 10px; align-items: center; margin-top: 18px; }
+.spacer { flex: 1; }
+.alert.ok { background: rgba(63,198,121,.12); border-color: rgba(63,198,121,.35); color: #9fe6bd; }
+
+/* toggle switch */
+.switch { position: relative; width: 46px; height: 26px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+.switch span { position: absolute; inset: 0; background: var(--surface-3); border: 1px solid var(--border); border-radius: 999px; cursor: pointer; transition: background .15s; }
+.switch span::after { content: ''; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.switch input:checked + span { background: var(--primary); border-color: var(--primary); }
+.switch input:checked + span::after { transform: translateX(20px); }
+.switch input:focus-visible + span { box-shadow: 0 0 0 3px rgba(51,95,255,.35); }
+
+/* ---------- fast flags ---------- */
+#view-fflags .card + .card { margin-top: 20px; }
+#ff-search { margin-bottom: 12px; }
+.ff-list { display: flex; flex-direction: column; }
+.ff-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+.ff-row:first-child { border-top: 0; }
+.ff-name { flex: 1; min-width: 0; font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
+.ff-default { font-size: 12px; color: #6f727c; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; }
+.ff-row input.ff-value { width: 200px; padding: 6px 10px; font-family: ui-monospace, monospace; font-size: 13px; }
+.ff-row.overridden .ff-name { color: #9cb4ff; }
+.ff-reset { padding: 0 10px; height: 30px; font-size: 13px; }
+.ff-add { display: flex; gap: 8px; margin-top: 14px; }
+.ff-add input { padding: 8px 12px; font-family: ui-monospace, monospace; font-size: 13px; }
+.ff-add input:first-child { flex: 2; }
+.ff-add input:nth-child(2) { flex: 1; }
+
+/* ---------- debug bar ---------- */
+.footer { justify-content: flex-start; gap: 0; font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 11.5px; padding: 7px 14px; overflow-x: auto; white-space: nowrap; }
+.dbg { padding: 0 10px; border-left: 1px solid #2a2c33; }
+.dbg:first-child { border-left: 0; padding-left: 0; }
+.dbg:empty { display: none; }
+.dbg.warn { color: var(--warning); }
+.dbg.good { color: #6fd39a; }
