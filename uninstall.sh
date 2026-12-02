@@ -23,14 +23,19 @@ if [ "${1:-}" != "-y" ]; then
 fi
 
 # Stop a running copy (it wipes its browser profile on the way out).
-if pgrep -f "$DIR/app/main.mjs" >/dev/null 2>&1; then
-  pkill -TERM -f "$DIR/app/main.mjs" || true
-  for _ in $(seq 1 50); do pgrep -f "$DIR/app/main.mjs" >/dev/null 2>&1 || break; sleep 0.1; done
-  pkill -KILL -f "$DIR/chromium/" 2>/dev/null || true
-  echo "  Stopped the running app"
-fi
-
 NODE="$(command -v node || true)"
+if [ -n "$NODE" ]; then
+  "$NODE" "$DIR/app/main.mjs" --quit >/dev/null 2>&1 || true
+fi
+# Fallback: any process still running from this folder (whatever its command line looks like).
+for pid in $(pgrep -f 'app/main\.mjs' 2>/dev/null) $(pgrep -f "$DIR/chromium/" 2>/dev/null); do
+  if [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$DIR" ] || tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$DIR/"; then
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+done
+for _ in $(seq 1 50); do pgrep -f "$DIR/chromium/" >/dev/null 2>&1 || break; sleep 0.1; done
+pkill -KILL -f "$DIR/chromium/" 2>/dev/null || true
+
 if [ -n "$NODE" ]; then
   "$NODE" "$DIR/app/desktop.mjs" uninstall
 else

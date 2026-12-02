@@ -40,19 +40,23 @@ const dbg = (...a) => DEBUG && console.log('[debug]', ...a);
 
 // Command line: `node app/main.mjs [--prepare] [roblox link]`
 //   --prepare      download/update Chromium and exit (used by install.sh)
+//   --quit         ask the running copy to close (used by uninstall.sh)
 //   roblox link    roblox://…, roblox-player:…, or a roblox.com game link (passed by the desktop entry)
 const ARGS = process.argv.slice(2);
 const PREPARE_ONLY = ARGS.includes('--prepare');
+const QUIT = ARGS.includes('--quit');
 const LAUNCH_ARG = ARGS.find((a) => !a.startsWith('--')) ?? null;
 
 // Started from the app menu there is no terminal: keep a log of the last run in data/.
-if (!process.stdout.isTTY && !PREPARE_ONLY) {
+// Called only once we know we're the running instance (a hand-off launch must not touch it).
+function logToFileIfNoTerminal() {
+  if (process.stdout.isTTY || PREPARE_ONLY) return;
   try {
     fs.mkdirSync(path.join(ROOT, 'data'), { recursive: true, mode: 0o700 });
     const out = fs.createWriteStream(path.join(ROOT, 'data', 'roblox-web.log'), { flags: 'w' });
-    const write = (stream) => (chunk, enc, cb) => { out.write(chunk); return true; };
-    process.stdout.write = write(process.stdout);
-    process.stderr.write = write(process.stderr);
+    const write = (chunk) => { out.write(chunk); return true; };
+    process.stdout.write = write;
+    process.stderr.write = write;
   } catch {}
 }
 
@@ -295,7 +299,7 @@ function handOffToRunningInstance() {
   return new Promise((resolve) => {
     const sock = net.connect(SOCKET);
     sock.once('connect', () => {
-      sock.end(JSON.stringify({ link: LAUNCH_ARG }) + '\n');
+      sock.end(JSON.stringify(QUIT ? { quit: true } : { link: LAUNCH_ARG }) + '\n');
       resolve(true);
     });
     sock.once('error', () => resolve(false));
@@ -312,6 +316,7 @@ function listenForOtherLaunches() {
     sock.on('end', () => {
       let msg = {};
       try { msg = JSON.parse(buf); } catch {}
+      if (msg.quit) { log('Asked to quit.'); shutdown(0); return; }
       onLaunchRequest(msg.link ?? null);
     });
     sock.on('error', () => {});
@@ -417,17 +422,54 @@ const PAGE_SCRIPT = `(() => {
   };
   new MutationObserver(fix).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['href', 'rel'] });
   fix();
-  // Ask the app to pre-authorize pointer lock (see primePointerLock) once this game page has focus.
+  // Pointer-lock notice (see primePointerLock in main.mjs for the full story).
   if (!launcher && location.origin === 'https://play.roblox.com' && location.pathname.startsWith('/games/start')) {
-    let primed = false;
-    const prime = () => {
-      if (primed || !document.hasFocus() || document.pointerLockElement) return;
-      fetch('/__rbxweb/api/prime-pointer-lock', { method: 'POST', body: '{}' })
-        .then((r) => r.json()).then((j) => { if (j && j.ok) primed = true; }).catch(() => {});
+    const HOLD_MS = 4200;            // a bit longer than Chromium's 3.8 s notice
+    let primed = false;              // Chromium currently allows silent re-locks in this tab
+    let priming = false;
+    let lockedAt = 0;
+    let exitByPage = false;
+    let deferredExit = null;
+    const realExit = Document.prototype.exitPointerLock;
+    // When not primed yet, keep a lock until the notice has timed out before releasing it, so
+    // Chromium grants silent re-locks from then on (it only does that after a full timeout).
+    Document.prototype.exitPointerLock = function () {
+      if (!primed && document.pointerLockElement && lockedAt) {
+        const wait = HOLD_MS - (performance.now() - lockedAt);
+        if (wait > 0) {
+          clearTimeout(deferredExit);
+          deferredExit = setTimeout(() => { exitByPage = true; realExit.call(document); }, wait);
+          return;
+        }
+      }
+      exitByPage = true;
+      return realExit.call(this);
     };
+    document.addEventListener('pointerlockchange', () => {
+      if (document.pointerLockElement) {
+        lockedAt = performance.now();
+        clearTimeout(deferredExit);
+        return;
+      }
+      const held = lockedAt ? performance.now() - lockedAt : 0;
+      if (exitByPage && held >= HOLD_MS - 300) primed = true;  // notice timed out -> silent from now on
+      if (!exitByPage) primed = false;                           // Esc / focus loss: Chromium resets
+      exitByPage = false;
+      lockedAt = 0;
+    }, true);
+    // As soon as the game page has focus, take one lock during the loading screen and hold it
+    // until the notice times out, so it doesn't appear later when you first right-click.
+    const prime = () => {
+      if (primed || priming || !document.hasFocus() || document.pointerLockElement) return;
+      priming = true;
+      fetch('/__rbxweb/api/prime-pointer-lock', { method: 'POST', body: '{}' })
+        .then((r) => r.json()).catch(() => ({}))
+        .then((j) => { priming = false; if (j && j.ok) primed = true; });
+    };
+    window.__rbxwebPointerHold = HOLD_MS;
     window.addEventListener('load', prime);
     window.addEventListener('focus', prime);
-    setTimeout(prime, 1500);
+    setTimeout(prime, 1000);
   }
   const placeId = new URLSearchParams(location.search).get('placeId');
   if (!launcher && location.origin === 'https://play.roblox.com' && placeId && /^\\d+$/.test(placeId)) {
@@ -437,19 +479,29 @@ const PAGE_SCRIPT = `(() => {
 })();`;
 
 // ---------------------------------------------------------------- pointer-lock notice
-// Chromium shows "<site> – To show your cursor, press Esc" every time a page gets a *fresh* pointer
-// lock (Roblox locks the mouse on right-click to turn the camera). There is no switch to disable it,
-// but Chromium re-locks *silently* when the page itself released the previous lock in the same tab.
-// So when a game page opens, the app locks and immediately releases the pointer once (a trusted
-// gesture via DevTools, during the loading screen). Every lock Roblox takes after that is a silent
-// re-lock. Pressing Esc yourself resets this, so the notice can show once more after that.
+// Chromium shows "<site> – To show your cursor, press Esc" for 3.8 s whenever a page takes a pointer
+// lock (Roblox locks the mouse on right-click to turn the camera). There is no switch to disable it.
+// From Chromium's PointerLockController: a lock is *silent* (no notice) when
+//   1. the previous lock in this tab was released by the page itself, and
+//   2. the last notice in this tab stayed up for its full 3.8 s (hide reason "timeout").
+// A right-click drag is usually shorter than 3.8 s, so on its own Roblox never earns (2) and the
+// notice appears on every right-click. So for each game page the app takes one lock itself during
+// the loading screen (trusted gesture via DevTools), holds it until the notice has timed out, then
+// releases it from the page. Every lock Roblox takes after that is silent. If you press Esc, the
+// page script keeps Roblox's next lock until the notice times out, which restores silent re-locks.
 async function primePointerLock(sessionId) {
   if (!sessionId) return { ok: false };
   try {
     const { result } = await cdp.send('Runtime.evaluate', {
       expression: `(async () => {
         if (document.pointerLockElement) return 'locked';
+        const hold = window.__rbxwebPointerHold || 4200;
         await document.documentElement.requestPointerLock();
+        const t0 = performance.now();
+        while (performance.now() - t0 < hold) {
+          await new Promise((r) => setTimeout(r, 100));
+          if (!document.pointerLockElement) return 'interrupted';
+        }
         document.exitPointerLock();
         return 'ok';
       })()`,
@@ -458,7 +510,7 @@ async function primePointerLock(sessionId) {
       returnByValue: true,
     }, sessionId);
     dbg('prime pointer lock:', result?.value);
-    return { ok: result?.value === 'ok' || result?.value === 'locked' };
+    return { ok: result?.value === 'ok' };
   } catch (e) {
     dbg('prime pointer lock failed:', e.message);
     return { ok: false };
@@ -556,9 +608,11 @@ async function setupTarget({ sessionId, targetInfo, waitingForDebugger }) {
 // ---------------------------------------------------------------- main
 async function main() {
   if (!PREPARE_ONLY && (await handOffToRunningInstance())) {
-    console.log('[roblox-web] Already running; handed the request to the open window.');
+    console.log(QUIT ? '[roblox-web] Asked the running copy to close.' : '[roblox-web] Already running; handed the request to the open window.');
     process.exit(0);
   }
+  if (QUIT) { console.log('[roblox-web] Not running.'); process.exit(0); }
+  logToFileIfNoTerminal();
   console.log('\n  ROBLOX WEB  ·  standalone Web Play\n');
   chromiumInfo = await ensureChromium(path.join(ROOT, 'chromium'));
   if (PREPARE_ONLY) process.exit(0);
@@ -629,6 +683,11 @@ async function main() {
   cdp.on('Target.attachedToTarget', (p) => { setupTarget(p); });
   cdp.on('Fetch.requestPaused', (p, sessionId) => { onRequestPaused(p, sessionId); });
   cdp.on('Page.frameNavigated', onFrameNavigated);
+  // A Roblox link opened while a game is running switches games in this window: never let a
+  // "Leave site?" prompt block that.
+  cdp.on('Page.javascriptDialogOpening', ({ type }, sessionId) => {
+    if (type === 'beforeunload') cdp.send('Page.handleJavaScriptDialog', { accept: true }, sessionId).catch(() => {});
+  });
   cdp.on('Target.detachedFromTarget', ({ sessionId }) => {
     lastUrl.delete(sessionId);
     if (sessionId === mainSession) mainSession = null;

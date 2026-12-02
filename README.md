@@ -40,7 +40,7 @@ Roblox Web handles the same links as the Roblox app and passes them to the web p
 | Website "Play" button | `roblox-player:1+launchmode:play+gameinfo:...+placelauncherurl:...` (RequestGame, RequestGameJob, RequestPrivateGame, RequestFollowUser) |
 | Pasted game link | `https://www.roblox.com/games/1818/...` or `.../games/start?placeId=1818` |
 
-`roblox://` with nothing after it, `roblox://navigation/...` and `launchmode:app` just open the app. If you aren't logged in yet, the launcher asks for your cookie first and then joins. Only one copy runs: a link clicked while the app is open goes to that window.
+`roblox://` with nothing after it, `roblox://navigation/...` and `launchmode:app` just open the app. If you aren't logged in yet, the launcher asks for your cookie first and then joins. Only one copy runs. A link clicked while the app is open goes to that window: if you're in a game, it leaves that game and joins the new one in the same window.
 
 ## What happens on launch
 
@@ -62,7 +62,7 @@ The cookie is saved in `data/session.enc` using AES-256-GCM. The key is derived 
 - Roblox only officially allows Web Play in Chrome on Windows, macOS and Android, so by default the app tells Roblox it's Chrome on Windows (user agent and client hints). Turn this off with `"spoofWindows": false` in `config.json`.
 - Your account still has to have Web Play access from Roblox's rollout.
 - **Window title and icon** are set by the app, not the site. A script injected into every page pins the title to `Roblox Web | <game>` and the favicon to the logo, which is embedded as a `data:` URL. On Linux, Chromium runs through X11/XWayland by default (`"linuxDisplay": "x11"`), because native-Wayland Chromium never gives its window an icon; on X11 the window icon is that favicon. Set `"linuxDisplay": "wayland"` for native Wayland if you don't care about the icon.
-- **"To show your cursor, press Esc" notice:** Chromium has no switch to turn this off. It only shows it for a fresh mouse lock; when a page releases the mouse itself and grabs it again, Chromium does it silently. So when a game page opens, the app locks and releases the mouse once during the loading screen, and Roblox's right-click camera locks after that are silent. If you press Esc yourself, the notice can show once more.
+- **"To show your cursor, press Esc" notice:** Chromium has no switch to turn this off. It shows the notice for 3.8 seconds whenever a page locks the mouse. It skips the notice when the page released the previous lock itself *and* the last notice in that tab stayed up the full 3.8 seconds. A right-click camera drag is usually shorter than that, so Roblox alone never qualifies. So on each game page the app locks the mouse during the loading screen, holds it until the notice times out, and then releases it. After that, Roblox's right-click locks are silent. If you press Esc, the next lock is held until the notice times out, which makes later locks silent again.
 
 ## config.json (optional)
 
