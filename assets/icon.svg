@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>Roblox Web</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4d7bff"/>
+      <stop offset="1" stop-color="#1f3fd6"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".22"/>
+      <stop offset=".5" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="hole">
+      <rect x="98" y="98" width="60" height="60" rx="6"/>
+    </clipPath>
+  </defs>
+  <!-- tilted block -->
+  <g transform="rotate(-14 128 128)">
+    <rect x="30" y="30" width="196" height="196" rx="34" fill="url(#tile)"/>
+    <rect x="30" y="30" width="196" height="196" rx="34" fill="url(#shine)"/>
+    <!-- square window with a globe = "web" -->
+    <rect x="94" y="94" width="68" height="68" rx="9" fill="#0b1440"/>
+    <g clip-path="url(#hole)" fill="none" stroke="#7fd3ff" stroke-width="4.5" stroke-linecap="round">
+      <circle cx="128" cy="128" r="25"/>
+      <ellipse cx="128" cy="128" rx="11" ry="25"/>
+      <path d="M103 128h50M107 115h42M107 141h42M128 103v50"/>
+    </g>
+  </g>
+</svg>

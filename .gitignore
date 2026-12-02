@@ -1,0 +1,27 @@
+# Downloaded at runtime: local Chromium build (never shipped)
+chromium/
+
+# Per-user runtime data: encrypted .ROBLOSECURITY cookie, prefs, temporary browser profiles
+data/
+*.enc
+
+# Local user settings (see README for the format)
+config.json
+
+# Node / tooling
+node_modules/
+npm-debug.log*
+*.log
+
+# Secrets just in case
+.env
+.env.*
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
+.claude/settings.local.json

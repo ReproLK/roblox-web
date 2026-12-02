@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Roblox Web | Launcher</title>
+  <link rel="icon" type="image/svg+xml" href="/__rbxweb/assets/icon.svg">
+  <link rel="stylesheet" href="/__rbxweb/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/__rbxweb/assets/icon.svg" alt="" class="brand-logo">
+      <span class="brand-name">ROBLOX <b>WEB</b></span>
+    </div>
+    <nav class="nav">
+      <span class="nav-item active">Play</span>
+    </nav>
+    <div class="topbar-right">
+      <div id="gpu-chip" class="chip" title="WebGPU status"><span class="dot"></span><span id="gpu-text">WebGPU…</span></div>
+      <div id="top-user" class="top-user" hidden>
+        <span class="robux" id="top-robux" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><rect x="8.5" y="8.5" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2.4"/></svg><span id="top-robux-n"></span></span>
+        <img id="top-avatar" alt="">
+      </div>
+    </div>
+  </header>
+
+  <main id="app">
+    <!-- Loading -->
+    <section id="view-loading" class="view center">
+      <div class="spinner"></div>
+      <p class="muted" id="loading-text">Checking your session…</p>
+    </section>
+
+    <!-- Sign in -->
+    <section id="view-signin" class="view" hidden>
+      <div class="signin">
+        <img src="/__rbxweb/assets/icon.svg" alt="" class="signin-logo">
+        <h1>Log in to Roblox</h1>
+        <p class="muted center-text">Paste your <code>.ROBLOSECURITY</code> cookie. It's stored encrypted in this app's folder and only ever sent to roblox.com.</p>
+        <div id="signin-alert" class="alert" hidden></div>
+        <label class="field">
+          <span>Cookie</span>
+          <textarea id="cookie-input" rows="4" spellcheck="false" autocomplete="off" placeholder="_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you…"></textarea>
+        </label>
+        <button id="cookie-submit" class="btn btn-primary btn-block">Log In</button>
+        <details class="help">
+          <summary>Where do I find my cookie?</summary>
+          <ol>
+            <li>Log in at roblox.com in your normal browser.</li>
+            <li>Open DevTools (F12) → <b>Application</b> → <b>Cookies</b> → <code>https://www.roblox.com</code>.</li>
+            <li>Copy the value of <code>.ROBLOSECURITY</code> and paste it above.</li>
+          </ol>
+          <p class="muted small">Never share this value with anyone — it logs into your account.</p>
+        </details>
+      </div>
+    </section>
+
+    <!-- Home -->
+    <section id="view-home" class="view" hidden>
+      <div class="profile">
+        <div class="avatar-wrap"><img id="avatar" alt=""></div>
+        <div class="profile-main">
+          <div class="profile-names">
+            <h1 id="display-name"></h1>
+            <svg id="verified" class="verified" viewBox="0 0 24 24" hidden aria-label="Verified"><path fill="#335fff" d="m12 1 3 2.2 3.7-.1 1.1 3.5 3 2.2-1.2 3.5 1.2 3.5-3 2.2-1.1 3.5-3.7-.1L12 23l-3-2.2-3.7.1-1.1-3.5-3-2.2 1.2-3.5L1.2 8.8l3-2.2 1.1-3.5 3.7.1z"/><path d="m7.5 12 3 3 6-6" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span id="premium" class="badge-premium" hidden title="Premium">Premium</span>
+          </div>
+          <div class="username">@<span id="username"></span></div>
+          <div class="stats">
+            <div><b id="stat-friends">–</b><span>Friends</span></div>
+            <div><b id="stat-followers">–</b><span>Followers</span></div>
+            <div><b id="stat-robux">–</b><span>Robux</span></div>
+            <div><b id="stat-joined">–</b><span>Joined</span></div>
+            <div><b id="stat-id">–</b><span>User ID</span></div>
+          </div>
+        </div>
+        <div class="profile-actions">
+          <button id="signout" class="btn btn-secondary btn-sm">Log Out</button>
+        </div>
+      </div>
+
+      <div class="grid">
+        <div class="card play-card">
+          <h2>Join an experience</h2>
+          <label class="field">
+            <span>Place ID or game link</span>
+            <div class="input-row">
+              <input id="place-input" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="e.g. 118432405506309">
+            </div>
+          </label>
+          <div id="place-preview" class="place-preview" hidden>
+            <div class="place-thumb"><img id="place-thumb" alt=""></div>
+            <div class="place-body">
+              <img id="place-icon" class="place-icon" alt="">
+              <div class="place-meta">
+                <div class="place-name" id="place-name"></div>
+                <div class="muted small" id="place-creator"></div>
+                <div class="muted small" id="place-stats"></div>
+              </div>
+            </div>
+          </div>
+          <div id="play-alert" class="alert" hidden></div>
+          <button id="play" class="btn btn-play btn-block" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.4-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" fill="currentColor"/></svg>
+            <span>Play</span>
+          </button>
+        </div>
+
+        <div class="card recent-card">
+          <h2>Recently played</h2>
+          <div id="recent" class="recent"></div>
+          <p id="recent-empty" class="muted small">Nothing yet — games you join show up here.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="footer-chromium">Chromium</span>
+    <span>·</span>
+    <span>Fresh profile every launch — cleared on exit</span>
+    <span id="footer-spoof" hidden>·</span>
+    <span id="footer-spoof-text" hidden>Web Play mode: Windows</span>
+  </footer>
+
+  <script src="/__rbxweb/launcher.js"></script>
+</body>
+</html>
