@@ -15,8 +15,79 @@
     return String(n);
   };
 
+  // ---------------- Roblox API (called from this page, exactly like Roblox's own play page does)
+  const rbx = async (url) => {
+    const r = await fetch(url, { credentials: 'include' });
+    let body = null;
+    try { body = await r.json(); } catch {}
+    return { status: r.status, ok: r.ok, body };
+  };
+  const get = (url) => rbx(url).then((r) => (r.ok ? r.body : null)).catch(() => null);
+
+  /** { status: 'valid'|'invalid'|'error', user?, message? } for the cookie currently in the browser. */
+  async function loadUser() {
+    let auth;
+    try { auth = await rbx('https://users.roblox.com/v1/users/authenticated'); }
+    catch { return { status: 'error', message: "Couldn't reach Roblox." }; }
+    if (auth.status === 401 || auth.status === 403) return { status: 'invalid' };
+    if (!auth.ok || typeof auth.body?.id !== 'number') return { status: 'error', message: `Roblox returned HTTP ${auth.status}.` };
+    const { id, name, displayName } = auth.body;
+    const [profile, headshot, currency, premium, friends, followers] = await Promise.all([
+      get(`https://users.roblox.com/v1/users/${id}`),
+      get(`https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${id}&size=150x150&format=Png&isCircular=false`),
+      get(`https://economy.roblox.com/v1/users/${id}/currency`),
+      get(`https://premiumfeatures.roblox.com/v1/users/${id}/validate-membership`),
+      get(`https://friends.roblox.com/v1/users/${id}/friends/count`),
+      get(`https://friends.roblox.com/v1/users/${id}/followers/count`),
+    ]);
+    return {
+      status: 'valid',
+      user: {
+        id, name, displayName,
+        created: profile?.created ?? null,
+        verified: !!profile?.hasVerifiedBadge,
+        headshot: headshot?.data?.[0]?.imageUrl ?? null,
+        robux: typeof currency?.robux === 'number' ? currency.robux : null,
+        premium: premium === true,
+        friends: friends?.count ?? null,
+        followers: followers?.count ?? null,
+      },
+    };
+  }
+
+  async function loadPlace(placeId) {
+    let universeId = null, name = null, creator = null, verified = false, playable = true, reason = null;
+    const details = await get(`https://games.roblox.com/v1/games/multiget-place-details?placeIds=${placeId}`);
+    const d = Array.isArray(details) ? details[0] : null;
+    if (d) {
+      ({ universeId, name } = d);
+      creator = d.builder; verified = !!d.hasVerifiedBadge; playable = d.isPlayable !== false;
+      reason = d.reasonProhibited && d.reasonProhibited !== 'None' ? d.reasonProhibited : null;
+    } else {
+      universeId = (await get(`https://apis.roblox.com/universes/v1/places/${placeId}/universe`))?.universeId ?? null;
+    }
+    if (!universeId) return null;
+    const [games, icon, thumb] = await Promise.all([
+      get(`https://games.roblox.com/v1/games?universeIds=${universeId}`),
+      get(`https://thumbnails.roblox.com/v1/games/icons?universeIds=${universeId}&size=256x256&format=Png&isCircular=false`),
+      get(`https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds=${universeId}&countPerUniverse=1&size=768x432&format=Png&isCircular=false`),
+    ]);
+    const g = games?.data?.[0];
+    return {
+      placeId: String(placeId), universeId,
+      name: name ?? g?.name ?? `Place ${placeId}`,
+      creator: creator ?? g?.creator?.name ?? null,
+      verified: verified || !!g?.creator?.hasVerifiedBadge,
+      playing: g?.playing ?? null, visits: g?.visits ?? null,
+      playable, reason,
+      icon: icon?.data?.[0]?.imageUrl ?? null,
+      thumbnail: thumb?.data?.[0]?.thumbnails?.[0]?.imageUrl ?? null,
+    };
+  }
+  const userForApp = (u) => u && { id: u.id, name: u.name, displayName: u.displayName };
+
   function show(view) {
-    for (const v of ['loading', 'signin', 'home']) $(`view-${v}`).hidden = v !== view;
+    for (const v of ['nogpu', 'loading', 'signin', 'home']) $(`view-${v}`).hidden = v !== view;
   }
   function alertBox(el, msg, warn = false) {
     el.hidden = !msg;
@@ -24,27 +95,32 @@
     el.classList.toggle('warn', warn);
   }
 
-  // ---------------- WebGPU status
-  (async () => {
+  // ---------------- WebGPU gate — Roblox Web requires a working (hardware) WebGPU adapter.
+  async function requireWebGPU() {
     const chip = $('gpu-chip'), text = $('gpu-text');
     try {
-      if (!navigator.gpu) throw new Error('navigator.gpu missing');
+      if (!navigator.gpu) throw { reason: 'WebGPU is not available in this browser build.', detail: 'navigator.gpu is missing' };
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (!adapter) throw new Error('no adapter');
+      if (!adapter) throw { reason: 'Your system did not provide a WebGPU adapter.', detail: 'requestAdapter() returned null' };
       const info = adapter.info || {};
-      const software = /swiftshader/i.test(`${info.vendor} ${info.architecture}`);
-      chip.classList.add(software ? 'bad' : 'ok');
-      text.textContent = software ? 'WebGPU (software)' : 'WebGPU on';
       const desc = [info.vendor, info.architecture, info.description].filter(Boolean).join(' · ') || 'available';
-      chip.title = `WebGPU adapter: ${desc}`;
+      if (/swiftshader|llvmpipe|software/i.test(`${info.vendor} ${info.architecture} ${info.description}`)) {
+        throw { reason: 'Only a software WebGPU renderer is available, which is too slow to play.', detail: `adapter: ${desc}`, software: true };
+      }
+      // Make sure a device (with the texture compression Roblox needs) can actually be created.
+      try { await adapter.requestDevice(); } catch (e) { throw { reason: "Your GPU's WebGPU support couldn't be initialized.", detail: String(e.message || e) }; }
+      chip.classList.add('ok'); text.textContent = 'WebGPU on'; chip.title = `WebGPU adapter: ${desc}`;
       api('gpu', { ok: true, adapter: desc }).catch(() => {});
+      return true;
     } catch (e) {
-      chip.classList.add('bad');
-      text.textContent = 'WebGPU off';
-      chip.title = `WebGPU unavailable: ${e.message}`;
-      api('gpu', { ok: false, error: e.message }).catch(() => {});
+      chip.classList.add('bad'); text.textContent = 'WebGPU off'; chip.title = e.detail || 'WebGPU unavailable';
+      $('nogpu-msg').textContent = e.reason || 'WebGPU is unavailable.';
+      $('nogpu-detail').textContent = e.detail || '';
+      show('nogpu');
+      api('gpu', { ok: false, error: e.detail || e.reason, software: !!e.software }).catch(() => {});
+      return false;
     }
-  })();
+  }
 
   // ---------------- session
   let user = null;
@@ -75,35 +151,51 @@
     setTimeout(() => $('cookie-input').focus(), 50);
   }
 
+  // Starts a game: `launch` = { placeId?, userId?, gameInstanceId?, accessCode?, linkCode?, launchData? }.
+  async function startGame(launch, place) {
+    const auth = await loadUser();
+    if (auth.status === 'invalid') {
+      await api('session-result', { valid: false });
+      toSignin('Your cookie expired. Please enter a new one.', true);
+      return false;
+    }
+    if (auth.status !== 'valid') { alertBox($('play-alert'), auth.message); return false; }
+    const r = await api('play', { launch, place: place && { name: place.name, icon: place.icon, creator: place.creator } });
+    if (r.error) { alertBox($('play-alert'), r.error); return false; }
+    show('loading');
+    $('loading-text').textContent = `Joining ${place?.name || r.label || 'game'}…`;
+    return true; // the app navigates this window to the game
+  }
+
   // If the app was opened by a roblox:// / roblox-player: link, join it now.
   async function joinPending() {
     let r;
     try { r = await api('pending'); } catch { return false; }
-    if (r && r.url) {
-      show('loading');
-      $('loading-text').textContent = `Joining ${r.label || 'game'}…`;
-      location.href = r.url;
-      return true;
-    }
-    if (r && r.error) alertBox($('play-alert'), r.error);
-    return false;
+    if (!r || !r.launch) return false;
+    const place = r.launch.placeId ? await loadPlace(r.launch.placeId).catch(() => null) : null;
+    return startGame(r.launch, place);
   }
 
   async function checkSession() {
     show('loading');
     $('loading-text').textContent = 'Checking your session…';
     let s;
-    try { s = await api('session'); } catch (e) { s = { status: 'error', message: e.message }; }
-    if (s.status === 'valid') {
-      renderUser(s.user);
+    try { s = await api('session'); } catch (e) { return toSignin(e.message); }
+    if (!s.saved) return toSignin(s.undecryptable ? "Your saved login couldn't be decrypted (moved to another machine?). Please enter your cookie again." : '', !!s.undecryptable);
+    const v = await loadUser();
+    if (v.status === 'valid') {
+      await api('session-result', { valid: true, user: userForApp(v.user) });
+      renderUser(v.user);
       if (await joinPending()) return;
       show('home');
       setTimeout(() => $('place-input').focus(), 50);
       return;
     }
-    if (s.status === 'none') return toSignin('');
-    if (s.status === 'invalid') return toSignin('Your saved cookie has expired or was logged out. Please enter a new one.', true);
-    toSignin(`${s.message || 'Could not verify your cookie.'} Check your connection and try again.`);
+    if (v.status === 'invalid') {
+      await api('session-result', { valid: false });
+      return toSignin('Your saved cookie has expired or was logged out. Please enter a new one.', true);
+    }
+    toSignin(`${v.message || 'Could not verify your cookie.'} Check your connection and try again.`);
   }
 
   $('cookie-submit').addEventListener('click', async () => {
@@ -112,16 +204,19 @@
     if (!cookie) return alertBox($('signin-alert'), 'Paste your .ROBLOSECURITY cookie first.');
     btn.disabled = true; btn.textContent = 'Checking…';
     try {
-      const s = await api('cookie', { cookie });
-      if (s.status === 'valid') {
+      const t = await api('cookie-try', { cookie });
+      if (t.error) throw new Error(t.error);
+      const v = await loadUser();
+      await api('cookie-result', { valid: v.status === 'valid', user: userForApp(v.user) });
+      if (v.status === 'valid') {
         $('cookie-input').value = '';
         alertBox($('signin-alert'), '');
-        renderUser(s.user);
+        renderUser(v.user);
         if (await joinPending()) return;
         show('home');
         $('place-input').focus();
       } else {
-        alertBox($('signin-alert'), s.message || 'That cookie is not valid.');
+        alertBox($('signin-alert'), v.status === 'invalid' ? 'That cookie is not valid.' : v.message);
       }
     } catch (e) {
       alertBox($('signin-alert'), e.message);
@@ -153,11 +248,11 @@
     $('play').disabled = !id;
     alertBox($('play-alert'), '');
     if (!id) { $('place-preview').hidden = true; return; }
-    const p = await api('place', { placeId: id }).catch(() => null);
+    const p = await loadPlace(id).catch(() => null);
     if (seq !== lookupSeq) return;
-    if (!p || p.error) {
+    if (!p) {
       $('place-preview').hidden = true;
-      alertBox($('play-alert'), p?.error || 'Could not look up that place.', true);
+      alertBox($('play-alert'), "Couldn't find that place.", true);
       currentPlace = { placeId: id };
       return;
     }
@@ -184,10 +279,8 @@
     const btn = $('play');
     btn.disabled = true; btn.classList.add('loading'); btn.querySelector('span').textContent = 'Joining…';
     try {
-      const r = await api('play', { placeId: id });
-      if (r.url) { location.href = r.url; return; }
-      if (r.session && r.session.status === 'invalid') return toSignin('Your cookie expired. Please enter a new one.', true);
-      alertBox($('play-alert'), r.error || 'Could not start the game.');
+      const place = currentPlace && currentPlace.placeId === id && currentPlace.name ? currentPlace : await loadPlace(id).catch(() => null);
+      if (await startGame({ placeId: id }, place)) return;
     } catch (e) {
       alertBox($('play-alert'), e.message);
     }
@@ -214,6 +307,8 @@
 
   // ---------------- boot
   (async () => {
+    // WebGPU is mandatory: if it's missing, show the blocking screen and never continue.
+    if (!(await requireWebGPU())) return;
     const info = await api('info').catch(() => ({}));
     if (info.chromium) $('footer-chromium').textContent = `Chromium ${info.chromium.version || ''} (r${info.chromium.revision})`;
     $('footer-spoof').hidden = $('footer-spoof-text').hidden = !info.spoofWindows;

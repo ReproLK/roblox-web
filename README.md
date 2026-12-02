@@ -40,7 +40,7 @@ Roblox Web handles the same links as the Roblox app and passes them to the web p
 | Website "Play" button | `roblox-player:1+launchmode:play+gameinfo:...+placelauncherurl:...` (RequestGame, RequestGameJob, RequestPrivateGame, RequestFollowUser) |
 | Pasted game link | `https://www.roblox.com/games/1818/...` or `.../games/start?placeId=1818` |
 
-`roblox://` with nothing after it, `roblox://navigation/...` and `launchmode:app` just open the app. If you aren't logged in yet, the launcher asks for your cookie first and then joins. Only one copy runs. A link clicked while the app is open goes to that window: if you're in a game, it leaves that game and joins the new one in the same window.
+`roblox://` with nothing after it, `roblox://navigation/...` and `launchmode:app` just open the app. If you aren't logged in yet, the launcher asks for your cookie first and then joins. Only one copy runs. Opening Roblox Web again brings the existing window to the front. A link clicked while it's open goes to that window: if you're in a game, it leaves that game and joins the new one. The app claims this the moment it starts, before the Chromium update check, so even a launch during a Chromium download can't open a second copy.
 
 ## What happens on launch
 
@@ -51,18 +51,45 @@ Roblox Web handles the same links as the Roblox app and passes them to the web p
 
 When started from the app menu, the log of the last run is in `data/roblox-web.log`. You can also start it from a terminal with `node app/main.mjs [link]`.
 
-Closing the window (X), pressing Ctrl+C in the terminal or killing the process stops everything: Chromium and all its helper processes, and the profile is wiped.
+Closing the window (X), pressing Ctrl+C in the terminal or killing the process stops everything: Chromium and all its helper processes, and the browser data is wiped.
+
+## Fresh browser every launch
+
+Chromium runs with a throwaway profile in `data/profile-*`, and its scratch files (shared-memory fallbacks, the process-singleton socket, crash dumps) go in a private temp dir under the system runtime dir (`$XDG_RUNTIME_DIR/rbxw-*`), pointed at with `TMPDIR`. On exit both are deleted; if a previous run crashed, the leftovers are removed on the next launch. So cookies, cache and history never carry over between sessions — only your encrypted login, preferences, and saved Roblox settings in `data/` persist (see below).
+
+## Settings carry-over
+
+Because the profile is wiped each launch, the launcher also saves and restores the `localStorage` that `play.roblox.com` keeps, to `data/roblox-storage.json`, the same way the cookie is restored into the fresh profile. Volatile keys (the tab lock, crash markers, device probe) are filtered out so a stale one never carries over, and restored values never overwrite anything the live session already changed.
+
+Note: Roblox's own web client currently keeps truly-local toggles like **Volume** only in the engine's in-memory filesystem (a known Web Play beta limitation), so those are discarded by Roblox at the end of every session on every platform and can't be restored from storage. Account-tied settings such as **Game Language** and **Chat Translation** are stored on your Roblox account and already persist through your login. The carry-over covers everything Roblox keeps in browser storage today, and will pick up in-game settings automatically once Roblox stores them there.
 
 ## Cookie storage
 
-The cookie is saved in `data/session.enc` using AES-256-GCM. The key is derived with scrypt from this machine's `machine-id`, your OS username and this folder's path, so a copied file can't be decrypted somewhere else. If Roblox rotates the cookie while you play, the saved copy is updated. **Log Out** deletes the file.
+The cookie is saved in `data/session.enc` using AES-256-GCM. The key is derived with scrypt from this machine's `machine-id`, your OS username and this folder's path, so a copied file can't be decrypted somewhere else. On launch the cookie is put into the browser; the launcher then checks it with Roblox. If Roblox rotates the cookie while you play, the new value (set by Roblox's own servers in the browser) is saved. **Log Out** deletes the file.
+
+## Looking like ordinary Chrome
+
+Every Roblox API call — checking the cookie, reading your profile, looking up a game — is made by the launcher page *inside* Chromium, with the same origin, TLS and headers as Roblox's own play page. Node only holds the cookie, injects it, and starts games; it never talks to Roblox directly, and your cookie never leaves the browser's own requests.
+
+To Roblox the window looks like a normal Google Chrome tab on Windows:
+- The User-Agent, `navigator.userAgent`/`platform`, `navigator.userAgentData` (low and high entropy) and the `Sec-CH-UA-*` headers all say Chrome on Windows, in pages, iframes and workers. The brand list is built with Chromium's own algorithm for a Chrome build of this version, so the GREASE brand and ordering match real Chrome.
+- `navigator.webdriver` is `false` (via `--disable-blink-features=AutomationControlled`), and no automation or unusual feature flags are exposed — WebGPU runs without experimental extensions, `SharedArrayBuffer` comes from Roblox's own cross-origin isolation rather than a flag, and the DevTools channel uses a pipe (not a visible debugging port).
+- `navigator.platform` inside Web Workers is forced to `Win32` by a Chromium byte-patch (it's a compile-time constant on Linux that can't be set through DevTools; see the `workerPlatform` patch (`spoofWindows`) in `app/patch.mjs`).
+
+Residual tell: the WebGL/WebGPU GPU renderer string still reflects the real Linux/Vulkan driver, which a site that deeply fingerprints the GPU could notice. Roblox gates Web Play on the User-Agent/OS, not the GPU string, so this doesn't affect access. Turn all of this off with `"spoofWindows": false`.
 
 ## Notes
 
-- Roblox only officially allows Web Play in Chrome on Windows, macOS and Android, so by default the app tells Roblox it's Chrome on Windows (user agent and client hints). Turn this off with `"spoofWindows": false` in `config.json`.
+- Roblox only officially allows Web Play in Chrome on Windows, macOS and Android, so by default the app presents as Chrome on Windows (see *Looking like ordinary Chrome* above).
 - Your account still has to have Web Play access from Roblox's rollout.
-- **Window title and icon** are set by the app, not the site. A script injected into every page pins the title to `Roblox Web | <game>` and the favicon to the logo, which is embedded as a `data:` URL. On Linux, Chromium runs through X11/XWayland by default (`"linuxDisplay": "x11"`), because native-Wayland Chromium never gives its window an icon; on X11 the window icon is that favicon. Set `"linuxDisplay": "wayland"` for native Wayland if you don't care about the icon.
-- **"To show your cursor, press Esc" notice:** Chromium has no switch to turn this off. It shows the notice for 3.8 seconds whenever a page locks the mouse. It skips the notice when the page released the previous lock itself *and* the last notice in that tab stayed up the full 3.8 seconds. A right-click camera drag is usually shorter than that, so Roblox alone never qualifies. So on each game page the app locks the mouse during the loading screen, holds it until the notice times out, and then releases it. After that, Roblox's right-click locks are silent. If you press Esc, the next lock is held until the notice times out, which makes later locks silent again.
+- **WebGPU is required.** On launch the app checks for a working hardware WebGPU adapter. If WebGPU is missing, returns no adapter, or only a software renderer (SwiftShader/llvmpipe) is available, the launcher shows a full-screen error that can't be dismissed and won't continue — update your GPU drivers (and on Linux make sure Vulkan works), then start it again. Every game join always includes a valid `wasmJoinId`.
+- **Window title and icon** are set by the app, not by changing Roblox's pages. On X11 (the default) a small built-in X11 client (`app/x11.mjs`) sets the window title (`Roblox Web | <game>`) and the icon at 16–128 px, and puts them back whenever Chromium overwrites them — so Roblox's own pages are never touched. Chromium runs through X11/XWayland by default (`"linuxDisplay": "x11"`) because native-Wayland Chromium gives its window no icon at all; under `"linuxDisplay": "wayland"` only the title is set (via a tiny title-only page script) and the icon is left to the desktop.
+- **Chromium patches.** No setting turns off Chromium's own notices or its Esc handling, so the app patches the downloaded Chromium (`app/patch.mjs`). Each patch changes a few bytes and has its own option in `config.json`:
+  - `patchPointerLockNotice`: no "To show your cursor, press Esc" notice when Roblox locks the mouse (on every right-click). One byte in `PointerLockController::LockPointer` turns the "locked, show notice" state into Chromium's existing "silent lock" state.
+  - `patchFullscreenNotice`: no "Press Esc to exit full screen" or any other fullscreen notice. `ExclusiveAccessManager::GetExclusiveAccessExitBubbleType` always answers "no notice". Entering and leaving fullscreen work as normal.
+  - `patchEscapeKey`: Esc goes to the game, so Roblox's Esc menu works in fullscreen. `ExclusiveAccessManager::HandleUserKeyEvent` no longer uses Esc to leave fullscreen or release the mouse. Leave fullscreen from Roblox's settings or with F11; Alt+Tab releases the mouse.
+
+  The patcher finds each function by name, using the symbol table that Chromium's snapshot builds include. It only patches when the code looks exactly as expected, and it runs again after every Chromium update. If a future build doesn't match, that patch is skipped, Chromium keeps its normal behaviour for it, and the log says so. Setting an option to `false` undoes that patch.
 
 ## config.json (optional)
 
@@ -70,6 +97,10 @@ The cookie is saved in `data/session.enc` using AES-256-GCM. The key is derived 
 {
   "spoofWindows": true,
   "linuxDisplay": "x11",
+  "patchPointerLockNotice": true,
+  "patchFullscreenNotice": true,
+  "patchEscapeKey": true,
+  "enableUnsafeWebGpu": false,
   "windowWidth": 1440,
   "windowHeight": 900,
   "extraChromiumFlags": []
@@ -83,12 +114,15 @@ Set `RBXWEB_DEBUG=1` to see Chromium's logs and the DevTools traffic.
 ```
 install.sh          register the app + download Chromium
 uninstall.sh        undo everything install.sh did, delete downloads and data
-app/main.mjs        lifecycle, Chromium flags, DevTools pipe, launcher API, single instance
+app/main.mjs        lifecycle, DevTools pipe, launcher API, single instance, data wiping
 app/uri.mjs         roblox:// / roblox-player: / roblox.com link parsing
 app/desktop.mjs     app-menu entry + link-handler registration (used by the scripts)
+app/patch.mjs       Chromium patches (pointer-lock notice, fullscreen notice, Esc key)
+app/x11.mjs         sharp window icon + raising the window (minimal X11 client)
 app/chromium.mjs    local Chromium download / update
 app/vault.mjs       encrypted cookie storage
-app/roblox.mjs      Roblox API calls + wasmJoinId
+app/browser.mjs     Chromium command line + the "Chrome on Windows" identity
+app/roblox.mjs      cookie normalising + wasmJoinId join-link builder
 app/ui/             launcher page (served inside the app window)
 assets/icon.svg     app logo (icon.png = the same logo, embedded as the window icon)
 chromium/           downloaded Chromium (git-ignored)

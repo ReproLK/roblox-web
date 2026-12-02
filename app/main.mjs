@@ -5,12 +5,16 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import net from 'node:net';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { ensureChromium } from './chromium.mjs';
+import { PATCHES } from './patch.mjs';
+import { startWindowManager } from './x11.mjs';
 import { CDP } from './cdp.mjs';
 import { Vault } from './vault.mjs';
-import { normalizeCookie, validateCookie, placeDetails, joinUrl } from './roblox.mjs';
-import { parseLaunchUri, describeLaunch } from './uri.mjs';
+import { normalizeCookie, joinUrl } from './roblox.mjs';
+import { parseLaunchUri, describeLaunch, sanitizeLaunch } from './uri.mjs';
+import { chromiumArgs, userAgentOverride } from './browser.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA = path.join(ROOT, 'data');
@@ -25,10 +29,20 @@ const APP_PREFIX = `${APP_ORIGIN}/__rbxweb/`;
 const DEFAULT_CONFIG = {
   // Roblox Web Play only allows Chrome on Windows/macOS/Android; report Windows so Linux isn't blocked.
   spoofWindows: true,
-  // Linux: run the window through X11/XWayland when available. Native-Wayland Chromium never gives
-  // its window an icon (desktops then show a generic one), while on X11 the window icon is the page
-  // favicon, which this program controls. Set to "wayland" to force native Wayland instead.
+  // Linux: run the window through X11/XWayland when available. There the app sets the window's
+  // title and icon itself (app/x11.mjs) without touching Roblox's pages; native-Wayland Chromium
+  // gives its window no icon at all. Set to "wayland" to force native Wayland instead.
   linuxDisplay: 'x11',
+  // Patches to the downloaded Chromium (see app/patch.mjs); re-applied after every update.
+  // Locking the mouse (Roblox right-click camera) never shows "To show your cursor, press Esc".
+  patchPointerLockNotice: true,
+  // Fullscreen never shows "Press Esc to exit full screen".
+  patchFullscreenNotice: true,
+  // Esc goes to the game (Roblox's Esc menu works in fullscreen) instead of leaving fullscreen /
+  // releasing the mouse. Leave fullscreen from Roblox's settings or with F11.
+  patchEscapeKey: true,
+  // Exposes experimental WebGPU features (visible to pages). Not needed for WebGPU itself.
+  enableUnsafeWebGpu: false,
   windowWidth: 1440,
   windowHeight: 900,
   // Extra command-line switches for Chromium, e.g. ["--force-device-scale-factor=1"].
@@ -81,21 +95,45 @@ const prefsFile = path.join(DATA, 'prefs.json');
 let prefs = readJson(prefsFile, { recent: [] });
 const savePrefs = () => fs.writeFileSync(prefsFile, JSON.stringify(prefs, null, 2));
 
+// Roblox in-game settings carry-over. Each launch uses a fresh browser profile, so the localStorage
+// that play.roblox.com keeps (experiment/IXP cache, and any settings Roblox stores there) would be
+// lost. We snapshot it to data/roblox-storage.json and restore it into the fresh profile, the same
+// way the cookie is restored. Volatile keys (tab lock, crash markers, device probe) are excluded so
+// a stale one never carries over. NOTE: truly local toggles like Volume are kept only in the
+// engine's in-memory filesystem by Roblox itself (a known Web Play limitation), so those can't be
+// persisted from storage until Roblox stores them; account-tied settings (language, chat
+// translation) already persist via your login.
+const STORAGE_ORIGIN = 'https://play.roblox.com';
+const storageFile = path.join(DATA, 'roblox-storage.json');
+const VOLATILE_KEYS = new Set(['roblox-webclient-active-tab-v1', 'rbxPerfDeviceId.v1', 'rbxDeviceProbe.v1', 'rbxPerfSamples.v1']);
+const isVolatileKey = (k) => VOLATILE_KEYS.has(k) || k.startsWith('rbx.sessionExit.');
+let savedStorage = readJson(storageFile, {}); // { key: value } restored into each fresh profile
+
 let cookie = vault.load();          // decrypted .ROBLOSECURITY (in memory only)
 let currentUser = null;             // last validated user
 let chromiumInfo = null;
 let chrome = null;                  // ChildProcess
 let cdp = null;
 let profileDir = null;
+let scratchDir = null;
 let shuttingDown = false;
 let mainSession = null;             // DevTools session of the app window's page
 let mainTargetId = null;
 let pendingLaunch = null;           // parsed roblox link waiting to be joined
+let windowManager = null;           // X11 helper: window title/icon + raising the window
+let useX11 = false;
+let candidateCookie = null;         // a cookie the user just entered, not yet confirmed by Roblox
+let windowTitle = 'Roblox Web | Launcher';
 
 // ---------------------------------------------------------------- lifecycle
 async function cleanupStaleProfiles() {
   for (const d of await fsp.readdir(DATA).catch(() => [])) {
     if (d.startsWith('profile-')) await fsp.rm(path.join(DATA, d), { recursive: true, force: true }).catch(() => {});
+  }
+  // Scratch dirs left in the system temp root by a previous crash (named rbxw-*, ours alone).
+  const sysTmp = process.env.XDG_RUNTIME_DIR || os.tmpdir();
+  for (const d of await fsp.readdir(sysTmp).catch(() => [])) {
+    if (d.startsWith('rbxw-')) await fsp.rm(path.join(sysTmp, d), { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -108,6 +146,8 @@ async function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   log('Shutting down...');
+  await saveRobloxStorage(); // capture the latest settings while the browser is still alive
+  windowManager?.stop();
   killChrome('SIGTERM');
   const deadline = Date.now() + 4000;
   while (chrome && chrome.exitCode === null && chrome.signalCode === null && Date.now() < deadline) {
@@ -116,9 +156,10 @@ async function shutdown(code = 0) {
   killChrome('SIGKILL');
   // Make sure every leftover child of the browser (GPU, renderers, zygote) is gone too.
   try { process.kill(-chrome?.pid, 'SIGKILL'); } catch {}
-  if (profileDir) {
+  for (const dir of [profileDir, scratchDir]) {
+    if (!dir) continue;
     for (let i = 0; i < 10; i++) {
-      try { await fsp.rm(profileDir, { recursive: true, force: true }); break; }
+      try { await fsp.rm(dir, { recursive: true, force: true }); break; }
       catch { await new Promise((r) => setTimeout(r, 200)); }
     }
   }
@@ -131,12 +172,12 @@ process.on('uncaughtException', (e) => { console.error(e); shutdown(1); });
 process.on('unhandledRejection', (e) => { console.error(e); });
 
 // ---------------------------------------------------------------- cookies in the browser
-async function injectCookie() {
-  if (!cdp || !cookie) return;
+async function injectCookie(value = cookie) {
+  if (!cdp || !value) return;
   await cdp.send('Storage.setCookies', {
     cookies: [{
       name: '.ROBLOSECURITY',
-      value: cookie,
+      value,
       domain: '.roblox.com',
       path: '/',
       secure: true,
@@ -153,38 +194,53 @@ async function clearBrowserCookies() {
   await cdp.send('Storage.clearCookies').catch(() => {});
 }
 
-// Roblox can rotate .ROBLOSECURITY while you play; keep the saved copy in sync.
+// Roblox can rotate .ROBLOSECURITY while you play; keep the saved copy in sync. The new value was set
+// by Roblox's own servers in this browser, so it's stored as-is (no extra requests to Roblox).
 async function syncRotatedCookie() {
   if (!cdp || !cookie || !currentUser) return;
   try {
     const { cookies } = await cdp.send('Storage.getCookies');
     const c = cookies.find((x) => x.name === '.ROBLOSECURITY' && x.domain.endsWith('roblox.com'));
     if (!c || !c.value || c.value === cookie) return;
-    const v = await validateCookie(c.value);
-    if (v.status === 'valid' && v.user.id === currentUser.id) {
-      cookie = c.value;
-      vault.save(cookie);
-      log('Roblox refreshed your session cookie; saved the new one (encrypted).');
-    }
+    cookie = c.value;
+    vault.save(cookie);
+    log('Roblox refreshed your session cookie; saved the new one (encrypted).');
   } catch {}
+}
+
+// Snapshot play.roblox.com localStorage (filtered) so settings survive the fresh-profile wipe.
+async function saveRobloxStorage() {
+  if (!cdp || !mainSession) return;
+  try {
+    const { entries } = await cdp.send('DOMStorage.getDOMStorageItems', {
+      storageId: { securityOrigin: STORAGE_ORIGIN, isLocalStorage: true },
+    }, mainSession);
+    if (!Array.isArray(entries)) return;
+    const snap = {};
+    for (const [k, v] of entries) if (!isVolatileKey(k)) snap[k] = v;
+    if (JSON.stringify(snap) === JSON.stringify(savedStorage)) return;
+    savedStorage = snap;
+    fs.writeFileSync(storageFile, JSON.stringify(snap));
+    dbg(`saved ${Object.keys(snap).length} Roblox storage keys`);
+  } catch (e) {
+    dbg('saveRobloxStorage failed', e.message);
+  }
+}
+
+// A document-start script that seeds the saved localStorage into play.roblox.com before any Roblox
+// code runs, without overwriting anything the live session already set (set-if-absent).
+function storageRestoreScript() {
+  const keep = Object.fromEntries(Object.entries(savedStorage).filter(([k]) => !isVolatileKey(k)));
+  if (!Object.keys(keep).length) return null;
+  return `(() => { if (location.origin !== ${JSON.stringify(STORAGE_ORIGIN)}) return;
+    try { const s = ${JSON.stringify(keep)}; for (const k in s) if (localStorage.getItem(k) === null) localStorage.setItem(k, s[k]); } catch {} })();`;
 }
 
 // ---------------------------------------------------------------- launcher API
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' };
 
-async function sessionResponse() {
-  if (!cookie) return { status: 'none' };
-  const v = await validateCookie(cookie);
-  if (v.status === 'valid') {
-    currentUser = v.user;
-    await injectCookie();
-  } else if (v.status === 'invalid') {
-    currentUser = null;
-    await clearBrowserCookies();
-  }
-  return v;
-}
-
+// The launcher page makes every Roblox API call itself (same origin, TLS and headers as Roblox's own
+// play page). Node only holds the cookie, puts it into the browser, and starts games.
 const placeNames = new Map(); // placeId -> game name, for window titles
 
 function rememberPlace(p) {
@@ -193,38 +249,58 @@ function rememberPlace(p) {
   savePrefs();
 }
 
-async function handleApi(route, method, body, sessionId) {
+const pickUser = (u) => (u && Number.isInteger(u.id) ? { id: u.id, name: String(u.name ?? ''), displayName: String(u.displayName ?? '') } : null);
+
+async function handleApi(route, method, body) {
   switch (route) {
     case 'info':
       return {
-        chromium: chromiumInfo && { version: chromiumInfo.version, revision: chromiumInfo.revision, channel: chromiumInfo.channel },
+        chromium: chromiumInfo && { version: chromiumInfo.stableVersion || chromiumInfo.version, revision: chromiumInfo.revision, channel: chromiumInfo.channel },
         spoofWindows: config.spoofWindows,
-        hasSavedCookie: !!cookie,
         lastPlaceId: prefs.lastPlaceId ?? '',
         recent: prefs.recent ?? [],
       };
 
     case 'session':
-      return sessionResponse();
+      // Put the saved cookie into the browser; the launcher then checks it with Roblox.
+      if (!cookie) return { saved: false, undecryptable: vault.exists() };
+      await injectCookie(cookie);
+      return { saved: true };
 
-    case 'gpu':
-      if (body?.ok && /swiftshader/i.test(body.adapter ?? '')) log(`WARNING: WebGPU is running in software (SwiftShader), not on your GPU. Check your GPU drivers / Vulkan (vulkaninfo).`);
-      else if (body?.ok) log(`WebGPU is ON — adapter: ${body.adapter || 'available'}`);
-      else log(`WARNING: WebGPU is OFF (${body?.error ?? 'unknown'}). Try setting "linuxDisplay" to "wayland" (or "x11") in config.json.`);
-      return { ok: true };
-
-    case 'cookie': {
-      const c = normalizeCookie(body?.cookie);
-      if (!c) return { status: 'invalid', message: 'Paste your .ROBLOSECURITY cookie.' };
-      const v = await validateCookie(c);
-      if (v.status === 'valid') {
-        cookie = c;
-        currentUser = v.user;
-        vault.save(cookie);
-        await injectCookie();
-        log(`Signed in as ${v.user.displayName} (@${v.user.name}); cookie saved encrypted.`);
+    case 'session-result': {
+      const user = pickUser(body?.user);
+      if (body?.valid && user) {
+        if (currentUser?.id !== user.id) log(`Signed in as ${user.displayName} (@${user.name}).`);
+        currentUser = user;
+      } else {
+        currentUser = null;
+        await clearBrowserCookies();
       }
-      return v;
+      return { ok: true };
+    }
+
+    case 'cookie-try': {
+      const c = normalizeCookie(body?.cookie);
+      if (!c) return { error: 'Paste your .ROBLOSECURITY cookie.' };
+      candidateCookie = c;
+      await clearBrowserCookies();
+      await injectCookie(c);
+      return { ok: true };
+    }
+
+    case 'cookie-result': {
+      const user = pickUser(body?.user);
+      if (body?.valid && user && candidateCookie) {
+        cookie = candidateCookie;
+        currentUser = user;
+        vault.save(cookie);
+        log(`Signed in as ${user.displayName} (@${user.name}); cookie saved encrypted.`);
+      } else {
+        await clearBrowserCookies();
+        if (cookie) await injectCookie(cookie); // keep the previous login in the browser
+      }
+      candidateCookie = null;
+      return { ok: true };
     }
 
     case 'signout':
@@ -234,66 +310,83 @@ async function handleApi(route, method, body, sessionId) {
       await clearBrowserCookies();
       return { ok: true };
 
-    case 'place': {
-      const id = String(body?.placeId ?? '').trim();
-      if (!/^\d{1,20}$/.test(id)) return { error: 'Enter a numeric Place ID' };
-      const p = await placeDetails(id, cookie);
-      return p ?? { error: "Couldn't find that place." };
-    }
-
-    case 'prime-pointer-lock':
-      return primePointerLock(sessionId);
-
-    case 'place-name': {
-      const id = String(body?.placeId ?? '').trim();
-      if (!/^\d{1,20}$/.test(id)) return { name: null };
-      if (!placeNames.has(id)) {
-        const p = await placeDetails(id, cookie).catch(() => null);
-        if (p?.name) placeNames.set(id, p.name);
-      }
-      return { name: placeNames.get(id) ?? null };
-    }
-
-    case 'play': {
-      const id = String(body?.placeId ?? '').trim();
-      if (!/^\d{1,20}$/.test(id)) return { error: 'Enter a numeric Place ID' };
-      return startJoin({ placeId: id });
-    }
+    case 'gpu':
+      if (body?.ok && /swiftshader/i.test(body.adapter ?? '')) log('WARNING: WebGPU is running in software (SwiftShader), not on your GPU. Check your GPU drivers / Vulkan (vulkaninfo).');
+      else if (body?.ok) log(`WebGPU is ON — adapter: ${body.adapter || 'available'}`);
+      else log(`WARNING: WebGPU is OFF (${body?.error ?? 'unknown'}). Try setting "linuxDisplay" to "wayland" (or "x11") in config.json.`);
+      return { ok: true };
 
     case 'pending': {
-      // A roblox:// / roblox-player: link opened the app: join it once the session is valid.
-      if (!pendingLaunch) return {};
+      // A roblox:// / roblox-player: link opened the app: the launcher joins it once logged in.
       const launch = pendingLaunch;
       pendingLaunch = null;
-      if (launch.open) return {};
-      return startJoin(launch);
+      return launch && !launch.open ? { launch } : {};
     }
+
+    case 'play':
+      return startJoin(sanitizeLaunch(body?.launch), body?.place);
   }
   return { error: `Unknown route ${route}` };
 }
 
-async function startJoin(launch) {
-  const v = await sessionResponse();
-  if (v.status !== 'valid') {
-    if (!launch.open) pendingLaunch = launch; // join right after the user logs in
-    return { error: v.message ?? 'Your cookie is no longer valid.', session: v };
-  }
+function startJoin(launch, place) {
+  if (launch.open) return { error: 'Nothing to join.' };
+  if (!currentUser) return { error: 'Not logged in.' };
+  if (!mainSession) return { error: 'The window is not ready yet.' };
   let label = describeLaunch(launch);
   if (launch.placeId) {
-    const id = launch.placeId;
-    const p = (await placeDetails(id, cookie).catch(() => null)) ?? { placeId: id, name: `Place ${id}` };
-    placeNames.set(id, p.name);
-    rememberPlace({ placeId: id, name: p.name, icon: p.icon ?? null, creator: p.creator ?? null });
-    label = `${p.name} (${describeLaunch(launch)})`;
+    const name = typeof place?.name === 'string' && place.name ? place.name.slice(0, 200) : `Place ${launch.placeId}`;
+    placeNames.set(launch.placeId, name);
+    rememberPlace({
+      placeId: launch.placeId,
+      name,
+      icon: typeof place?.icon === 'string' && /^https:\/\/[a-z0-9.-]+\.rbxcdn\.com\//i.test(place.icon) ? place.icon : null,
+      creator: typeof place?.creator === 'string' ? place.creator.slice(0, 100) : null,
+    });
+    label = `${name} (${describeLaunch(launch)})`;
   }
   log(`Joining ${label}`);
-  return { url: joinUrl(launch, v.user.id), label };
+  const url = joinUrl(launch, currentUser.id);
+  // Start the game the way a click on roblox.com would: a link navigation with a www.roblox.com
+  // referrer (never the launcher's own address). Done after this API response is delivered.
+  const session = mainSession;
+  setTimeout(() => {
+    cdp.send('Page.navigate', { url, referrer: 'https://www.roblox.com/', transitionType: 'link' }, session).catch(() => {});
+  }, 0);
+  return { ok: true, label };
 }
 
 // ---------------------------------------------------------------- single instance
-// Only one copy runs. A second launch (e.g. clicking a roblox:// link while playing) hands its link
-// to the running copy over an abstract unix socket (no file on disk) and exits.
+// Only one copy runs. The first copy claims an abstract unix socket (no file on disk) the moment it
+// starts, before the Chromium update check, so a launch during a long download can't start a second
+// copy. A second launch hands its link (or just "show yourself") to the running copy and exits:
+//   no link  -> the existing window comes to the front
+//   a link   -> the existing window leaves its current game and joins the new one
+// If two launches race, only one can claim the socket; the other hands off.
 const SOCKET = '\0roblox-web-' + crypto.createHash('sha256').update(ROOT).digest('hex').slice(0, 16);
+
+function claimInstance() {
+  return new Promise((resolve) => {
+    const server = net.createServer(onInstanceConnection);
+    server.once('error', (e) => resolve(e.code === 'EADDRINUSE' ? null : 'unavailable'));
+    server.listen(SOCKET, () => { server.unref(); resolve(server); });
+  });
+}
+
+function onInstanceConnection(sock) {
+  let buf = '';
+  sock.on('data', (d) => {
+    buf += d;
+    if (buf.length > 65536) sock.destroy();
+  });
+  sock.on('end', () => {
+    let msg = {};
+    try { msg = JSON.parse(buf); } catch {}
+    if (msg.quit) { log('Asked to quit.'); shutdown(0); return; }
+    onLaunchRequest(msg.link ?? null);
+  });
+  sock.on('error', () => {});
+}
 
 function handOffToRunningInstance() {
   return new Promise((resolve) => {
@@ -304,26 +397,6 @@ function handOffToRunningInstance() {
     });
     sock.once('error', () => resolve(false));
   });
-}
-
-function listenForOtherLaunches() {
-  const server = net.createServer((sock) => {
-    let buf = '';
-    sock.on('data', (d) => {
-      buf += d;
-      if (buf.length > 65536) sock.destroy();
-    });
-    sock.on('end', () => {
-      let msg = {};
-      try { msg = JSON.parse(buf); } catch {}
-      if (msg.quit) { log('Asked to quit.'); shutdown(0); return; }
-      onLaunchRequest(msg.link ?? null);
-    });
-    sock.on('error', () => {});
-  });
-  server.on('error', (e) => dbg('instance socket error', e.message));
-  server.listen(SOCKET);
-  server.unref();
 }
 
 function queueLaunch(link) {
@@ -341,6 +414,8 @@ async function onLaunchRequest(link) {
   if (!mainSession) return;
   // Bring the window forward; if there's something to join, go through the launcher (it checks the
   // login, then joins). A bare "open" just focuses the window.
+  log(launch && !launch.open ? 'Another launch: switching this window to the new game.' : 'Another launch: bringing the window to the front.');
+  windowManager?.activate();
   cdp.send('Page.bringToFront', {}, mainSession).catch(() => {});
   if (mainTargetId) cdp.send('Target.activateTarget', { targetId: mainTargetId }).catch(() => {});
   if (launch && !launch.open) cdp.send('Page.navigate', { url: APP_PREFIX }, mainSession).catch(() => {});
@@ -358,26 +433,35 @@ async function fulfill(sessionId, requestId, status, contentType, buf) {
   }, sessionId).catch(() => {});
 }
 
+// /__rbxweb/ exists only for the launcher. Roblox's pages, iframes, workers and popups must not be
+// able to reach it (that would reveal the app), so anything else is passed through untouched and
+// gets Roblox's normal 404.
+function launcherMayUse(params, sessionId) {
+  if (sessionId !== mainSession || params.frameId !== mainTargetId) return false;
+  if (params.resourceType === 'Document') return true;          // top-level navigation of the app window
+  return (lastUrl.get(sessionId) ?? '').startsWith(APP_PREFIX); // the launcher page is what's showing
+}
+
 async function onRequestPaused(params, sessionId) {
   const { requestId, request } = params;
-  const url = new URL(request.url);
-  if (!request.url.startsWith(APP_PREFIX)) {
-    // A Roblox favicon: always answer with our logo.
-    return fulfill(sessionId, requestId, 200, MIME['.png'], Buffer.from(ICON_DATA_URL.split(',')[1], 'base64'));
+  if (!launcherMayUse(params, sessionId)) {
+    return cdp.send('Fetch.continueRequest', { requestId }, sessionId).catch(() => {});
   }
+  const url = new URL(request.url);
   const sub = url.pathname.replace(/^\/__rbxweb\/?/, '');
   dbg('serve', request.method, sub || '(index)');
   try {
     if (sub.startsWith('api/')) {
       let body = null;
       if (request.postData) { try { body = JSON.parse(request.postData); } catch {} }
-      const result = await handleApi(sub.slice(4), request.method, body, sessionId);
+      const result = await handleApi(sub.slice(4), request.method, body);
       return fulfill(sessionId, requestId, 200, MIME['.json'], JSON.stringify(result));
     }
     const rel = sub === '' ? 'index.html' : sub;
     const assetRoot = rel.startsWith('assets/') ? ROOT : UI;
     const file = path.normalize(path.join(assetRoot, rel));
-    if (!file.startsWith(assetRoot + path.sep)) return fulfill(sessionId, requestId, 403, 'text/plain', 'Forbidden');
+    const allowedRoot = rel.startsWith('assets/') ? path.join(ROOT, 'assets') : UI;
+    if (!file.startsWith(allowedRoot + path.sep)) return fulfill(sessionId, requestId, 403, 'text/plain', 'Forbidden');
     const data = await fsp.readFile(file);
     return fulfill(sessionId, requestId, 200, MIME[path.extname(file)] ?? 'application/octet-stream', data);
   } catch (e) {
@@ -387,157 +471,34 @@ async function onRequestPaused(params, sessionId) {
 }
 
 // ---------------------------------------------------------------- window title + icon
-// In --app mode Chromium names the window after the page title and gives it the page's favicon as
-// its icon; there is no switch or DevTools call to set them directly. So the program owns them by
-// owning what every page reports: this script is injected (before any site code runs) into every
-// top-level page and pins the title to "Roblox Web | <game>" and the favicon to our logo.
-// The logo is embedded as a data: URL, so it never touches the network — no site, cache or service
-// worker can make it fail (a failed favicon leaves the window with no icon at all).
-const ICON_DATA_URL = 'data:image/png;base64,' + fs.readFileSync(path.join(ROOT, 'assets', 'icon.png')).toString('base64');
-
-const PAGE_SCRIPT = `(() => {
-  if (window.top !== window) return;
-  const ICON = ${JSON.stringify(ICON_DATA_URL)};
-  const launcher = location.pathname.startsWith('/__rbxweb/');
-  let name = launcher ? 'Launcher' : 'Roblox';
-  const want = () => 'Roblox Web | ' + name;
-  let busy = false;
-  const fix = () => {
-    if (busy) return;
-    busy = true;
+// X11 (default): the app sets the window's title and icon itself through X11 (app/x11.mjs), so
+// Roblox's pages are never modified. Native Wayland has no such channel, so there a small script
+// prefixes the page title with "Roblox Web | " (Roblox's page can see that; it's the trade-off).
+function titleFor(url) {
+  if (!url || url.startsWith(APP_PREFIX)) return 'Roblox Web | Launcher';
+  if (isGameUrl(url)) {
     try {
-      if (document.title !== want()) document.title = want();
-      const head = document.head || document.documentElement;
-      let found = false;
-      for (const l of document.querySelectorAll('link[rel~="icon"], link[rel="apple-touch-icon"]')) {
-        found = true;
-        if (l.getAttribute('href') !== ICON) { l.type = 'image/png'; l.setAttribute('href', ICON); }
-      }
-      if (!found && head) {
-        const l = document.createElement('link');
-        l.rel = 'icon'; l.type = 'image/png'; l.setAttribute('href', ICON);
-        head.appendChild(l);
-      }
-    } finally { busy = false; }
-  };
-  new MutationObserver(fix).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['href', 'rel'] });
+      const id = new URL(url).searchParams.get('placeId');
+      return `Roblox Web | ${(id && placeNames.get(id)) || 'Roblox'}`;
+    } catch {}
+  }
+  return 'Roblox Web';
+}
+
+function updateWindowTitle(url) {
+  windowTitle = titleFor(url);
+  windowManager?.setTitle(windowTitle);
+}
+
+const WAYLAND_TITLE_SCRIPT = `(() => {
+  if (window.top !== window || location.pathname.startsWith('/__rbxweb/')) return;
+  const P = 'Roblox Web | ';
+  const fix = () => { if (!document.title.startsWith(P)) document.title = P + (document.title || 'Roblox'); };
+  new MutationObserver(fix).observe(document, { subtree: true, childList: true, characterData: true });
   fix();
-  // Pointer-lock notice (see primePointerLock in main.mjs for the full story).
-  if (!launcher && location.origin === 'https://play.roblox.com' && location.pathname.startsWith('/games/start')) {
-    const HOLD_MS = 4200;            // a bit longer than Chromium's 3.8 s notice
-    let primed = false;              // Chromium currently allows silent re-locks in this tab
-    let priming = false;
-    let lockedAt = 0;
-    let exitByPage = false;
-    let deferredExit = null;
-    const realExit = Document.prototype.exitPointerLock;
-    // When not primed yet, keep a lock until the notice has timed out before releasing it, so
-    // Chromium grants silent re-locks from then on (it only does that after a full timeout).
-    Document.prototype.exitPointerLock = function () {
-      if (!primed && document.pointerLockElement && lockedAt) {
-        const wait = HOLD_MS - (performance.now() - lockedAt);
-        if (wait > 0) {
-          clearTimeout(deferredExit);
-          deferredExit = setTimeout(() => { exitByPage = true; realExit.call(document); }, wait);
-          return;
-        }
-      }
-      exitByPage = true;
-      return realExit.call(this);
-    };
-    document.addEventListener('pointerlockchange', () => {
-      if (document.pointerLockElement) {
-        lockedAt = performance.now();
-        clearTimeout(deferredExit);
-        return;
-      }
-      const held = lockedAt ? performance.now() - lockedAt : 0;
-      if (exitByPage && held >= HOLD_MS - 300) primed = true;  // notice timed out -> silent from now on
-      if (!exitByPage) primed = false;                           // Esc / focus loss: Chromium resets
-      exitByPage = false;
-      lockedAt = 0;
-    }, true);
-    // As soon as the game page has focus, take one lock during the loading screen and hold it
-    // until the notice times out, so it doesn't appear later when you first right-click.
-    const prime = () => {
-      if (primed || priming || !document.hasFocus() || document.pointerLockElement) return;
-      priming = true;
-      fetch('/__rbxweb/api/prime-pointer-lock', { method: 'POST', body: '{}' })
-        .then((r) => r.json()).catch(() => ({}))
-        .then((j) => { priming = false; if (j && j.ok) primed = true; });
-    };
-    window.__rbxwebPointerHold = HOLD_MS;
-    window.addEventListener('load', prime);
-    window.addEventListener('focus', prime);
-    setTimeout(prime, 1000);
-  }
-  const placeId = new URLSearchParams(location.search).get('placeId');
-  if (!launcher && location.origin === 'https://play.roblox.com' && placeId && /^\\d+$/.test(placeId)) {
-    fetch('/__rbxweb/api/place-name', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ placeId }) })
-      .then((r) => r.json()).then((j) => { if (j && j.name) { name = j.name; fix(); } }).catch(() => {});
-  }
 })();`;
 
-// ---------------------------------------------------------------- pointer-lock notice
-// Chromium shows "<site> – To show your cursor, press Esc" for 3.8 s whenever a page takes a pointer
-// lock (Roblox locks the mouse on right-click to turn the camera). There is no switch to disable it.
-// From Chromium's PointerLockController: a lock is *silent* (no notice) when
-//   1. the previous lock in this tab was released by the page itself, and
-//   2. the last notice in this tab stayed up for its full 3.8 s (hide reason "timeout").
-// A right-click drag is usually shorter than 3.8 s, so on its own Roblox never earns (2) and the
-// notice appears on every right-click. So for each game page the app takes one lock itself during
-// the loading screen (trusted gesture via DevTools), holds it until the notice has timed out, then
-// releases it from the page. Every lock Roblox takes after that is silent. If you press Esc, the
-// page script keeps Roblox's next lock until the notice times out, which restores silent re-locks.
-async function primePointerLock(sessionId) {
-  if (!sessionId) return { ok: false };
-  try {
-    const { result } = await cdp.send('Runtime.evaluate', {
-      expression: `(async () => {
-        if (document.pointerLockElement) return 'locked';
-        const hold = window.__rbxwebPointerHold || 4200;
-        await document.documentElement.requestPointerLock();
-        const t0 = performance.now();
-        while (performance.now() - t0 < hold) {
-          await new Promise((r) => setTimeout(r, 100));
-          if (!document.pointerLockElement) return 'interrupted';
-        }
-        document.exitPointerLock();
-        return 'ok';
-      })()`,
-      userGesture: true,
-      awaitPromise: true,
-      returnByValue: true,
-    }, sessionId);
-    dbg('prime pointer lock:', result?.value);
-    return { ok: result?.value === 'ok' };
-  } catch (e) {
-    dbg('prime pointer lock failed:', e.message);
-    return { ok: false };
-  }
-}
-
 // ---------------------------------------------------------------- per-target setup
-function uaOverride() {
-  const major = String(chromiumInfo?.version ?? '158').split('.')[0];
-  const full = chromiumInfo?.version ?? `${major}.0.0.0`;
-  return {
-    userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
-    platform: 'Win32',
-    userAgentMetadata: {
-      brands: [{ brand: 'Chromium', version: major }, { brand: 'Google Chrome', version: major }, { brand: 'Not_A Brand', version: '24' }],
-      fullVersionList: [{ brand: 'Chromium', version: full }, { brand: 'Google Chrome', version: full }, { brand: 'Not_A Brand', version: '24.0.0.0' }],
-      platform: 'Windows',
-      platformVersion: '19.0.0',
-      architecture: 'x86',
-      bitness: '64',
-      model: '',
-      mobile: false,
-      wow64: false,
-    },
-  };
-}
-
 // When you leave a game, Roblox sends the window to about:blank (or the roblox.com home page).
 // In this app that means "go back to the launcher".
 const lastUrl = new Map(); // page sessionId -> last main-frame URL
@@ -551,6 +512,7 @@ function onFrameNavigated({ frame }, sessionId) {
   const prev = lastUrl.get(sessionId);
   lastUrl.set(sessionId, frame.url);
   dbg('navigated', prev, '->', frame.url);
+  if (sessionId === mainSession) updateWindowTitle(frame.url);
   let back = false;
   if (frame.url === 'about:blank' && prev && prev !== 'about:blank') back = true;
   if (isGameUrl(prev)) {
@@ -568,30 +530,29 @@ function onFrameNavigated({ frame }, sessionId) {
 async function setupTarget({ sessionId, targetInfo, waitingForDebugger }) {
   const { type } = targetInfo;
   dbg('attached', type, targetInfo.url);
+  const ua = config.spoofWindows ? userAgentOverride(chromiumInfo) : null;
   try {
     if (type === 'page') {
       if (!mainSession) { mainSession = sessionId; mainTargetId = targetInfo.targetId; }
-      await cdp.send('Fetch.enable', {
-        patterns: [
-          { urlPattern: `${APP_PREFIX}*`, requestStage: 'Request' },
-          { urlPattern: '*://*.roblox.com/*favicon*', requestStage: 'Request' },
-        ],
-      }, sessionId);
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: `${APP_PREFIX}*`, requestStage: 'Request' }] }, sessionId);
       await cdp.send('Page.enable', {}, sessionId).catch(() => {});
-      await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PAGE_SCRIPT }, sessionId).catch(() => {});
+      if (!useX11) await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: WAYLAND_TITLE_SCRIPT }, sessionId).catch(() => {});
+      const restore = storageRestoreScript();
+      if (restore) await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: restore }, sessionId).catch(() => {});
+      await cdp.send('DOMStorage.enable', {}, sessionId).catch(() => {});
       lastUrl.set(sessionId, targetInfo.url);
-      if (config.spoofWindows) await cdp.send('Emulation.setUserAgentOverride', uaOverride(), sessionId);
-      // Catch workers spawned by the page (the Roblox engine runs in workers).
-      await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => {});
+      if (ua) await cdp.send('Emulation.setUserAgentOverride', ua, sessionId);
+    } else if (type === 'iframe') {
+      // Cross-site iframes (e.g. captcha frames) are separate targets and need the identity too.
+      if (ua) {
+        await cdp.send('Emulation.setUserAgentOverride', ua, sessionId)
+          .catch(() => cdp.send('Network.setUserAgentOverride', ua, sessionId)).catch(() => {});
+      }
     } else if (['worker', 'shared_worker', 'service_worker'].includes(type)) {
-      // Requests a worker makes for our files/favicons are answered by us too.
-      await cdp.send('Fetch.enable', {
-        patterns: [
-          { urlPattern: `${APP_PREFIX}*`, requestStage: 'Request' },
-          { urlPattern: '*://*.roblox.com/*favicon*', requestStage: 'Request' },
-        ],
-      }, sessionId).catch(() => {});
-      if (config.spoofWindows) await cdp.send('Network.setUserAgentOverride', uaOverride(), sessionId).catch(() => {});
+      if (ua) await cdp.send('Network.setUserAgentOverride', ua, sessionId).catch(() => {});
+    }
+    // Follow everything this target spawns (iframes, workers), so the identity applies everywhere.
+    if (['page', 'iframe', 'worker', 'shared_worker', 'service_worker'].includes(type)) {
       await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => {});
     }
   } catch (e) {
@@ -600,83 +561,100 @@ async function setupTarget({ sessionId, targetInfo, waitingForDebugger }) {
     if (waitingForDebugger) await cdp.send('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => {});
   }
   // The first window may have started loading before interception was ready; (re)load the launcher.
-  if (type === 'page' && targetInfo.url.startsWith(APP_PREFIX) && !waitingForDebugger) {
+  if (type === 'page' && sessionId === mainSession && targetInfo.url.startsWith(APP_PREFIX) && !waitingForDebugger) {
     await cdp.send('Page.navigate', { url: APP_PREFIX }, sessionId).catch(() => {});
   }
 }
 
+// ---------------------------------------------------------------- Chromium patches
+// See app/patch.mjs. Runs on every launch and after every Chromium download/update. What was
+// patched is remembered per Chromium revision in chromium/installed.json, so a patched build is
+// recognised and a patch can be undone when its config option is turned off.
+function applyChromiumPatches() {
+  const stateFile = path.join(ROOT, 'chromium', 'installed.json');
+  let state = {};
+  try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
+  delete state.pointerLockPatch; // older format
+  const stored = state.patches?.revision === chromiumInfo.revision ? state.patches.items ?? {} : {};
+  const items = {};
+  for (const p of PATCHES) {
+    const known = stored[p.id] ?? null;
+    if (!config[p.config]) {
+      if (known && p.undo(chromiumInfo.binary, known)) log(`Chromium patch removed (${p.config} is off): ${p.what}`);
+      continue;
+    }
+    const r = p.apply(chromiumInfo.binary, known);
+    if (r.status === 'patched' || r.status === 'already') {
+      const { status, detail, ...where } = r;
+      items[p.id] = where;
+      log(`Chromium patch ${r.status === 'patched' ? 'applied' : 'active'}: ${p.what}`);
+      if (r.status === 'patched') dbg(`  ${r.detail}`);
+    } else {
+      log(`WARNING: Chromium patch skipped (${r.detail}); this build keeps the normal behaviour for: ${p.what}`);
+    }
+  }
+  state.patches = { revision: chromiumInfo.revision, items };
+  try { fs.writeFileSync(stateFile, JSON.stringify(state, null, 2)); } catch {}
+}
+
 // ---------------------------------------------------------------- main
 async function main() {
-  if (!PREPARE_ONLY && (await handOffToRunningInstance())) {
-    console.log(QUIT ? '[roblox-web] Asked the running copy to close.' : '[roblox-web] Already running; handed the request to the open window.');
+  if (QUIT) {
+    console.log((await handOffToRunningInstance()) ? '[roblox-web] Asked the running copy to close.' : '[roblox-web] Not running.');
     process.exit(0);
   }
-  if (QUIT) { console.log('[roblox-web] Not running.'); process.exit(0); }
+  if (!PREPARE_ONLY) {
+    const claimed = await claimInstance();
+    if (claimed === null) {
+      const ok = await handOffToRunningInstance();
+      console.log(ok ? '[roblox-web] Already running; handed the request to the open window.' : '[roblox-web] Another copy is starting up; try again in a moment.');
+      process.exit(ok ? 0 : 1);
+    }
+  }
   logToFileIfNoTerminal();
   console.log('\n  ROBLOX WEB  ·  standalone Web Play\n');
   chromiumInfo = await ensureChromium(path.join(ROOT, 'chromium'));
+  applyChromiumPatches();
   if (PREPARE_ONLY) process.exit(0);
 
-  listenForOtherLaunches();
   queueLaunch(LAUNCH_ARG);
 
   await cleanupStaleProfiles();
   profileDir = path.join(DATA, `profile-${crypto.randomBytes(6).toString('hex')}`);
   await fsp.mkdir(profileDir, { recursive: true, mode: 0o700 });
+  // Chromium's scratch files (shared-memory fallbacks, the process-singleton socket, crash dumps)
+  // go under a private TMPDIR that we wipe on exit. It must be a SHORT path, because the singleton
+  // socket under it has the ~108-char unix-socket limit — so it lives in the system temp root, not
+  // in the (possibly deep) profile dir. Tracked in `scratchDir` and removed in shutdown().
+  const sysTmp = process.env.XDG_RUNTIME_DIR || os.tmpdir();
+  scratchDir = path.join(sysTmp, `rbxw-${crypto.randomBytes(6).toString('hex')}`);
+  await fsp.mkdir(scratchDir, { recursive: true, mode: 0o700 });
 
   // Which display backend Chromium uses: X11 (XWayland on Wayland desktops) unless configured
   // otherwise or no X server is available.
   const extra = (config.extraChromiumFlags ?? []).join(' ');
   const hasX = !!process.env.DISPLAY;
-  const useX11 = /--ozone-platform=x11/.test(extra) || !process.env.WAYLAND_DISPLAY || (config.linuxDisplay !== 'wayland' && hasX);
-  const wayland = !useX11;
-  const args = [
-    `--user-data-dir=${profileDir}`,
-    '--remote-debugging-pipe',
-    `--app=${APP_PREFIX}`,
-    `--window-size=${config.windowWidth},${config.windowHeight}`,
-    '--class=RobloxWeb',
-    // Fresh, quiet, self-contained browser
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-default-apps',
-    '--disable-sync',
-    '--disable-extensions',
-    '--disable-component-update',
-    '--disable-background-networking',
-    '--disable-breakpad',
-    '--disable-session-crashed-bubble',
-    '--hide-crash-restore-bubble',
-    '--disable-search-engine-choice-screen',
-    '--password-store=basic',
-    '--use-mock-keychain',
-    '--no-service-autorun',
-    '--autoplay-policy=no-user-gesture-required',
-    '--test-type', // hides the "unsupported command-line flag" infobar so it looks like a native app
-    // WebGPU on (Linux needs Vulkan + the unsafe-webgpu switch)
-    '--enable-unsafe-webgpu',
-    '--ignore-gpu-blocklist',
-    '--enable-gpu-rasterization',
-    '--enable-zero-copy',
-    // WebGPU itself always runs on Dawn's Vulkan backend. Vulkan *compositing* only works on X11,
-    // so it's enabled there and left off under native Wayland (where Chromium rejects it).
-    `--enable-features=${[...(wayland ? [] : ['Vulkan', 'VulkanFromANGLE', 'DefaultANGLEVulkan']), 'SharedArrayBuffer'].join(',')}`,
-    '--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,PrivacySandboxSettings4,ChromeWhatsNewUI,DesktopPWAsLinkCapturing',
-    ...(wayland ? ['--ozone-platform=wayland', '--enable-wayland-ime'] : ['--ozone-platform=x11']),
-    ...(config.extraChromiumFlags ?? []),
-  ];
+  useX11 = /--ozone-platform=x11/.test(extra) || !process.env.WAYLAND_DISPLAY || (config.linuxDisplay !== 'wayland' && hasX);
+  const args = chromiumArgs({ profileDir, appUrl: APP_PREFIX, useX11, config, chromiumInfo });
   dbg('chromium args', args.join(' '));
 
   chrome = spawn(chromiumInfo.binary, args, {
     detached: true,                     // own process group so we can kill every child on exit
     stdio: ['ignore', DEBUG ? 'inherit' : 'ignore', DEBUG ? 'inherit' : 'ignore', 'pipe', 'pipe'],
-    env: { ...process.env, CHROME_WRAPPER: '', GOOGLE_API_KEY: 'no', GOOGLE_DEFAULT_CLIENT_ID: 'no', GOOGLE_DEFAULT_CLIENT_SECRET: 'no' },
+    env: { ...process.env, TMPDIR: scratchDir, CHROME_WRAPPER: '', GOOGLE_API_KEY: 'no', GOOGLE_DEFAULT_CLIENT_ID: 'no', GOOGLE_DEFAULT_CLIENT_SECRET: 'no' },
   });
   chrome.on('error', (e) => { console.error('Failed to start Chromium:', e.message); shutdown(1); });
   chrome.on('exit', (code, signal) => {
     dbg('chromium exited', code, signal);
     shutdown(0); // closing the window (X) ends the whole program
   });
+
+  // X11: keep the window icon sharp (Chromium only gives X11 a 16 px favicon) and be able to raise it.
+  if (useX11) {
+    startWindowManager({ wmClass: 'RobloxWeb', pid: chrome.pid, iconPng: path.join(ROOT, 'assets', 'icon.png'), title: windowTitle, log: dbg })
+      .then((w) => { windowManager = w; w.setTitle(windowTitle); })
+      .catch((e) => log(`Window icon helper unavailable (${e.message}); using Chromium's icon.`));
+  }
 
   cdp = new CDP(chrome.stdio[3], chrome.stdio[4]);
   cdp.on('close', () => { if (!shuttingDown) shutdown(0); });
@@ -698,12 +676,13 @@ async function main() {
   await cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }).catch(() => {});
 
   if (cookie) {
-    // Inject straight away; the launcher re-validates it as soon as it opens.
+    // Inject straight away; the launcher checks it with Roblox as soon as it opens.
     await injectCookie().catch(() => {});
   } else if (vault.exists()) {
     log('Saved session could not be decrypted (moved to another machine?); please enter your cookie again.');
   }
   setInterval(syncRotatedCookie, 60_000).unref();
+  setInterval(saveRobloxStorage, 25_000).unref();
 
   log(`Chromium ${chromiumInfo.version} started with a fresh profile. Close the window to quit.`);
 }

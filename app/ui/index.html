@@ -26,6 +26,17 @@
   </header>
 
   <main id="app">
+    <!-- WebGPU required (blocking, cannot be dismissed) -->
+    <section id="view-nogpu" class="view center nogpu" hidden>
+      <div class="nogpu-card">
+        <svg class="nogpu-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 1 21h22L12 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 9v5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="17.5" r="1.3" fill="currentColor"/></svg>
+        <h1>WebGPU is required</h1>
+        <p id="nogpu-msg" class="muted"></p>
+        <p class="muted small">Roblox Web needs a working WebGPU GPU to run. Update your graphics drivers (and on Linux, make sure Vulkan works), then start Roblox Web again.</p>
+        <p id="nogpu-detail" class="nogpu-detail small"></p>
+      </div>
+    </section>
+
     <!-- Loading -->
     <section id="view-loading" class="view center">
       <div class="spinner"></div>

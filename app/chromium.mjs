@@ -146,7 +146,13 @@ export async function ensureChromium(baseDir) {
   }
 
   if (installedOk && installed.revision >= target.revision) {
-    log(`Up to date: Chromium ${installed.version ?? ''} (r${installed.revision})`);
+    // Remember the Chrome Stable version this build corresponds to (the snapshot binary itself
+    // reports x.y.z.0); the app uses it for the browser's reported full version.
+    if (target.version && installed.revision === target.revision && installed.stableVersion !== target.version) {
+      installed.stableVersion = target.version;
+      try { fs.writeFileSync(stateFile, JSON.stringify(installed, null, 2)); } catch {}
+    }
+    log(`Up to date: Chromium ${installed.stableVersion ?? installed.version ?? ''} (r${installed.revision})`);
     return { binary: binaryFor(baseDir, installed.revision), ...installed };
   }
 
@@ -178,7 +184,7 @@ export async function ensureChromium(baseDir) {
   const m = /([\d.]+)/.exec(v.stdout ?? '');
   if (m) version = m[1];
 
-  const state = { revision: target.revision, version, channel: target.channel, installedAt: new Date().toISOString() };
+  const state = { revision: target.revision, version, stableVersion: target.version ?? null, channel: target.channel, installedAt: new Date().toISOString() };
   fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
 
   // Remove older builds.

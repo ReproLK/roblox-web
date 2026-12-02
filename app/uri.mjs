@@ -30,6 +30,9 @@ function getCI(params, ...names) {
   return undefined;
 }
 
+/** Keeps only valid launch parameters; { open: true } if there's nothing to join. */
+export function sanitizeLaunch(p) { return clean(p ?? {}); }
+
 function clean(p) {
   const out = {};
   if (p.placeId && ID.test(p.placeId)) out.placeId = p.placeId;
