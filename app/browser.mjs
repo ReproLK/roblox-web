@@ -88,6 +88,13 @@ export function chromiumArgs({ profileDir, appUrl, useX11, config, chromiumInfo 
     '--test-type', // hides the "unsupported command-line flag" infobar; not visible to pages
     // Requests the browser makes on its own (outside any page/worker override) also say Windows.
     ...(config.spoofWindows ? [`--user-agent=${windowsUserAgent(chromeVersions(chromiumInfo).major)}`] : []),
+    // Keep the game at full speed when the window is minimized, unfocused or covered (e.g. on a
+    // second monitor) instead of letting Chromium slow the page down.
+    ...(config.keepRunningInBackground !== false ? [
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-background-timer-throttling',
+    ] : []),
     // GPU: WebGPU on Linux runs on Dawn's Vulkan backend.
     '--ignore-gpu-blocklist',
     '--enable-gpu-rasterization',

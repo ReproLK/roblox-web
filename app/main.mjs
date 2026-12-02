@@ -43,6 +43,8 @@ const DEFAULT_CONFIG = {
   patchEscapeKey: true,
   // Exposes experimental WebGPU features (visible to pages). Not needed for WebGPU itself.
   enableUnsafeWebGpu: false,
+  // Keep the game at full speed while the window is minimized, unfocused or covered.
+  keepRunningInBackground: true,
   windowWidth: 1440,
   windowHeight: 900,
   // Extra command-line switches for Chromium, e.g. ["--force-device-scale-factor=1"].

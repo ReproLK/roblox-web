@@ -82,6 +82,7 @@ Residual tell: the WebGL/WebGPU GPU renderer string still reflects the real Linu
 
 - Roblox only officially allows Web Play in Chrome on Windows, macOS and Android, so by default the app presents as Chrome on Windows (see *Looking like ordinary Chrome* above).
 - Your account still has to have Web Play access from Roblox's rollout.
+- **Full speed in the background.** Chromium normally slows down pages that are minimized, unfocused or covered. The app turns that off (`--disable-renderer-backgrounding`, `--disable-backgrounding-occluded-windows`, `--disable-background-timer-throttling`), so the game keeps running smoothly on a second monitor or behind other windows. Set `"keepRunningInBackground": false` to go back to Chromium's default.
 - **WebGPU is required.** On launch the app checks for a working hardware WebGPU adapter. If WebGPU is missing, returns no adapter, or only a software renderer (SwiftShader/llvmpipe) is available, the launcher shows a full-screen error that can't be dismissed and won't continue — update your GPU drivers (and on Linux make sure Vulkan works), then start it again. Every game join always includes a valid `wasmJoinId`.
 - **Window title and icon** are set by the app, not by changing Roblox's pages. On X11 (the default) a small built-in X11 client (`app/x11.mjs`) sets the window title (`Roblox Web | <game>`) and the icon at 16–128 px, and puts them back whenever Chromium overwrites them — so Roblox's own pages are never touched. Chromium runs through X11/XWayland by default (`"linuxDisplay": "x11"`) because native-Wayland Chromium gives its window no icon at all; under `"linuxDisplay": "wayland"` only the title is set (via a tiny title-only page script) and the icon is left to the desktop.
 - **Chromium patches.** No setting turns off Chromium's own notices or its Esc handling, so the app patches the downloaded Chromium (`app/patch.mjs`). Each patch changes a few bytes and has its own option in `config.json`:
@@ -101,6 +102,7 @@ Residual tell: the WebGL/WebGPU GPU renderer string still reflects the real Linu
   "patchFullscreenNotice": true,
   "patchEscapeKey": true,
   "enableUnsafeWebGpu": false,
+  "keepRunningInBackground": true,
   "windowWidth": 1440,
   "windowHeight": 900,
   "extraChromiumFlags": []
