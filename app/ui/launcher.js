@@ -75,12 +75,32 @@
     setTimeout(() => $('cookie-input').focus(), 50);
   }
 
+  // If the app was opened by a roblox:// / roblox-player: link, join it now.
+  async function joinPending() {
+    let r;
+    try { r = await api('pending'); } catch { return false; }
+    if (r && r.url) {
+      show('loading');
+      $('loading-text').textContent = `Joining ${r.label || 'game'}…`;
+      location.href = r.url;
+      return true;
+    }
+    if (r && r.error) alertBox($('play-alert'), r.error);
+    return false;
+  }
+
   async function checkSession() {
     show('loading');
     $('loading-text').textContent = 'Checking your session…';
     let s;
     try { s = await api('session'); } catch (e) { s = { status: 'error', message: e.message }; }
-    if (s.status === 'valid') { renderUser(s.user); show('home'); setTimeout(() => $('place-input').focus(), 50); return; }
+    if (s.status === 'valid') {
+      renderUser(s.user);
+      if (await joinPending()) return;
+      show('home');
+      setTimeout(() => $('place-input').focus(), 50);
+      return;
+    }
     if (s.status === 'none') return toSignin('');
     if (s.status === 'invalid') return toSignin('Your saved cookie has expired or was logged out. Please enter a new one.', true);
     toSignin(`${s.message || 'Could not verify your cookie.'} Check your connection and try again.`);
@@ -97,6 +117,7 @@
         $('cookie-input').value = '';
         alertBox($('signin-alert'), '');
         renderUser(s.user);
+        if (await joinPending()) return;
         show('home');
         $('place-input').focus();
       } else {

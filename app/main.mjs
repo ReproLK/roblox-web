@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { ensureChromium } from './chromium.mjs';
 import { CDP } from './cdp.mjs';
 import { Vault } from './vault.mjs';
 import { normalizeCookie, validateCookie, placeDetails, joinUrl } from './roblox.mjs';
+import { parseLaunchUri, describeLaunch } from './uri.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA = path.join(ROOT, 'data');
@@ -35,6 +37,24 @@ const DEFAULT_CONFIG = {
 
 const log = (...a) => console.log('[roblox-web]', ...a);
 const dbg = (...a) => DEBUG && console.log('[debug]', ...a);
+
+// Command line: `node app/main.mjs [--prepare] [roblox link]`
+//   --prepare      download/update Chromium and exit (used by install.sh)
+//   roblox link    roblox://…, roblox-player:…, or a roblox.com game link (passed by the desktop entry)
+const ARGS = process.argv.slice(2);
+const PREPARE_ONLY = ARGS.includes('--prepare');
+const LAUNCH_ARG = ARGS.find((a) => !a.startsWith('--')) ?? null;
+
+// Started from the app menu there is no terminal: keep a log of the last run in data/.
+if (!process.stdout.isTTY && !PREPARE_ONLY) {
+  try {
+    fs.mkdirSync(path.join(ROOT, 'data'), { recursive: true, mode: 0o700 });
+    const out = fs.createWriteStream(path.join(ROOT, 'data', 'roblox-web.log'), { flags: 'w' });
+    const write = (stream) => (chunk, enc, cb) => { out.write(chunk); return true; };
+    process.stdout.write = write(process.stdout);
+    process.stderr.write = write(process.stderr);
+  } catch {}
+}
 
 function loadConfig() {
   const file = path.join(ROOT, 'config.json');
@@ -64,6 +84,9 @@ let chrome = null;                  // ChildProcess
 let cdp = null;
 let profileDir = null;
 let shuttingDown = false;
+let mainSession = null;             // DevTools session of the app window's page
+let mainTargetId = null;
+let pendingLaunch = null;           // parsed roblox link waiting to be joined
 
 // ---------------------------------------------------------------- lifecycle
 async function cleanupStaleProfiles() {
@@ -230,16 +253,92 @@ async function handleApi(route, method, body, sessionId) {
     case 'play': {
       const id = String(body?.placeId ?? '').trim();
       if (!/^\d{1,20}$/.test(id)) return { error: 'Enter a numeric Place ID' };
-      const v = await sessionResponse();
-      if (v.status !== 'valid') return { error: v.message ?? 'Your cookie is no longer valid.', session: v };
-      const p = (await placeDetails(id, cookie).catch(() => null)) ?? { placeId: id, name: `Place ${id}` };
-      placeNames.set(id, p.name);
-      rememberPlace({ placeId: id, name: p.name, icon: p.icon ?? null, creator: p.creator ?? null });
-      log(`Joining ${p.name} (${id})`);
-      return { url: joinUrl(id, v.user.id) };
+      return startJoin({ placeId: id });
+    }
+
+    case 'pending': {
+      // A roblox:// / roblox-player: link opened the app: join it once the session is valid.
+      if (!pendingLaunch) return {};
+      const launch = pendingLaunch;
+      pendingLaunch = null;
+      if (launch.open) return {};
+      return startJoin(launch);
     }
   }
   return { error: `Unknown route ${route}` };
+}
+
+async function startJoin(launch) {
+  const v = await sessionResponse();
+  if (v.status !== 'valid') {
+    if (!launch.open) pendingLaunch = launch; // join right after the user logs in
+    return { error: v.message ?? 'Your cookie is no longer valid.', session: v };
+  }
+  let label = describeLaunch(launch);
+  if (launch.placeId) {
+    const id = launch.placeId;
+    const p = (await placeDetails(id, cookie).catch(() => null)) ?? { placeId: id, name: `Place ${id}` };
+    placeNames.set(id, p.name);
+    rememberPlace({ placeId: id, name: p.name, icon: p.icon ?? null, creator: p.creator ?? null });
+    label = `${p.name} (${describeLaunch(launch)})`;
+  }
+  log(`Joining ${label}`);
+  return { url: joinUrl(launch, v.user.id), label };
+}
+
+// ---------------------------------------------------------------- single instance
+// Only one copy runs. A second launch (e.g. clicking a roblox:// link while playing) hands its link
+// to the running copy over an abstract unix socket (no file on disk) and exits.
+const SOCKET = '\0roblox-web-' + crypto.createHash('sha256').update(ROOT).digest('hex').slice(0, 16);
+
+function handOffToRunningInstance() {
+  return new Promise((resolve) => {
+    const sock = net.connect(SOCKET);
+    sock.once('connect', () => {
+      sock.end(JSON.stringify({ link: LAUNCH_ARG }) + '\n');
+      resolve(true);
+    });
+    sock.once('error', () => resolve(false));
+  });
+}
+
+function listenForOtherLaunches() {
+  const server = net.createServer((sock) => {
+    let buf = '';
+    sock.on('data', (d) => {
+      buf += d;
+      if (buf.length > 65536) sock.destroy();
+    });
+    sock.on('end', () => {
+      let msg = {};
+      try { msg = JSON.parse(buf); } catch {}
+      onLaunchRequest(msg.link ?? null);
+    });
+    sock.on('error', () => {});
+  });
+  server.on('error', (e) => dbg('instance socket error', e.message));
+  server.listen(SOCKET);
+  server.unref();
+}
+
+function queueLaunch(link) {
+  const launch = parseLaunchUri(link);
+  if (link && !launch) log(`Ignoring unrecognised link: ${link}`);
+  if (launch && !launch.open) {
+    pendingLaunch = launch;
+    log(`Opened by link: ${describeLaunch(launch)}`);
+  }
+  return launch;
+}
+
+async function onLaunchRequest(link) {
+  const launch = queueLaunch(link);
+  if (!mainSession) return;
+  // Bring the window forward; if there's something to join, go through the launcher (it checks the
+  // login, then joins). A bare "open" just focuses the window.
+  cdp.send('Page.bringToFront', {}, mainSession).catch(() => {});
+  if (mainTargetId) cdp.send('Target.activateTarget', { targetId: mainTargetId }).catch(() => {});
+  if (launch && !launch.open) cdp.send('Page.navigate', { url: APP_PREFIX }, mainSession).catch(() => {});
 }
 
 async function fulfill(sessionId, requestId, status, contentType, buf) {
@@ -419,6 +518,7 @@ async function setupTarget({ sessionId, targetInfo, waitingForDebugger }) {
   dbg('attached', type, targetInfo.url);
   try {
     if (type === 'page') {
+      if (!mainSession) { mainSession = sessionId; mainTargetId = targetInfo.targetId; }
       await cdp.send('Fetch.enable', {
         patterns: [
           { urlPattern: `${APP_PREFIX}*`, requestStage: 'Request' },
@@ -455,8 +555,16 @@ async function setupTarget({ sessionId, targetInfo, waitingForDebugger }) {
 
 // ---------------------------------------------------------------- main
 async function main() {
+  if (!PREPARE_ONLY && (await handOffToRunningInstance())) {
+    console.log('[roblox-web] Already running; handed the request to the open window.');
+    process.exit(0);
+  }
   console.log('\n  ROBLOX WEB  ·  standalone Web Play\n');
   chromiumInfo = await ensureChromium(path.join(ROOT, 'chromium'));
+  if (PREPARE_ONLY) process.exit(0);
+
+  listenForOtherLaunches();
+  queueLaunch(LAUNCH_ARG);
 
   await cleanupStaleProfiles();
   profileDir = path.join(DATA, `profile-${crypto.randomBytes(6).toString('hex')}`);
@@ -521,7 +629,10 @@ async function main() {
   cdp.on('Target.attachedToTarget', (p) => { setupTarget(p); });
   cdp.on('Fetch.requestPaused', (p, sessionId) => { onRequestPaused(p, sessionId); });
   cdp.on('Page.frameNavigated', onFrameNavigated);
-  cdp.on('Target.detachedFromTarget', ({ sessionId }) => lastUrl.delete(sessionId));
+  cdp.on('Target.detachedFromTarget', ({ sessionId }) => {
+    lastUrl.delete(sessionId);
+    if (sessionId === mainSession) mainSession = null;
+  });
 
   await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
   // Browser-wide downloads go nowhere persistent.
