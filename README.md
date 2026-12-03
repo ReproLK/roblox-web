@@ -1,23 +1,47 @@
-<img src="assets/icon.svg" width="72" height="72" alt="">
+<p align="center"><img src="assets/icon.svg" width="96" height="96" alt=""></p>
 
-# Roblox Web
+<h1 align="center">Roblox Web</h1>
 
-A standalone Chromium app for **Roblox Web Play**: no address bar or tabs, WebGPU on, and a brand-new browser profile on every launch.
+<p align="center">Play Roblox on Linux through <b>Roblox Web Play</b>, in a standalone app window.</p>
+
+Roblox Web runs Roblox's official web player in its own copy of Chromium. You get an app window with no address bar or tabs, WebGPU on, and a brand-new browser profile on every launch. It has a launcher in the style of roblox.com, keeps you logged in, and opens `roblox://` links like the Roblox app does.
+
+## Features
+
+- **Standalone app.** It has its own window, title (`Roblox Web | <game>`), icon and app-menu entry. Only one copy runs at a time.
+- **Launcher.** Log in once, see your profile, then join any game by Place ID or link. It keeps a list of recently played games. Leaving a game takes you back to the launcher.
+- **Roblox links.** Clicking Play on roblox.com, joining a friend, private servers and `roblox://` deep links all open in Roblox Web.
+- **Fresh browser every time.** Cookies, cache and history are wiped when you quit. Only your encrypted login, your app settings and Roblox's saved settings are kept.
+- **Plays well in fullscreen.** There's no "press Esc" notice, and Esc opens Roblox's menu instead of leaving fullscreen.
+- **Full speed in the background.** The game isn't slowed down when the window is unfocused, covered or on another monitor.
+- **No extra network traffic.** The browser only talks to Roblox. The app's own Chromium update check is the only other request.
+- **Fast Flags.** Search Roblox's live flag list and override any flag from the launcher.
+- **Self-contained.** It has its own Chromium, kept up to date automatically, and doesn't install anything system-wide.
+
+## Requirements
+
+- Linux x86_64
+- Node.js 20 or newer
+- `unzip` or `python3` (to unpack Chromium)
+- A GPU with working WebGPU, which on Linux means working Vulkan drivers
+- A Roblox account with Web Play access (Roblox is rolling it out gradually)
 
 ## Install
 
 ```bash
+git clone https://github.com/ReproLK/roblox-web.git
+cd roblox-web
 ./install.sh
 ```
 
-Needs Node.js 20+ and `unzip` (or `python3`). Linux x64.
+The installer downloads Chromium into `./chromium/`, adds **Roblox Web** to your app menu (under Games), and makes it the handler for Roblox links. After that, open it from the app menu or click Play on any game on roblox.com.
 
-The installer downloads Chromium into `./chromium/`, adds **Roblox Web** to your app menu (under Games), and makes it the handler for Roblox links. Then open it from the menu, or click a Roblox link.
+You can also run it from a terminal:
 
-Everything stays in this folder. Outside it, only two things change, both in the places Linux desktops read app registrations from:
-
-- `~/.local/share/applications/roblox-web.desktop`, a symlink to `./roblox-web.desktop`
-- `~/.config/mimeapps.list`, which gets `x-scheme-handler/roblox` and `x-scheme-handler/roblox-player` lines
+```bash
+node app/main.mjs                  # open the launcher
+node app/main.mjs 'roblox://...'   # open a Roblox link
+```
 
 ## Uninstall
 
@@ -25,84 +49,162 @@ Everything stays in this folder. Outside it, only two things change, both in the
 ./uninstall.sh        # asks first; add -y to skip the question
 ```
 
-This stops the app if it's running and removes the app-menu entry and the link handler. If another app (such as Sober) handled Roblox links before, it's restored. It also deletes `chromium/` and `data/` (your saved login, preferences and logs). The source files stay; delete the folder if you don't need them.
+This stops the app and removes the app-menu entry and the link handler. If another app (such as Sober) handled Roblox links before, that app gets them back. It also deletes `chromium/` and `data/`, which hold your saved login, settings and logs. The source files stay; delete the folder too if you don't need them.
 
-## Roblox links
+## Using it
 
-Roblox Web handles the same links as the Roblox app and passes them to the web player:
+### First launch
+
+Paste your `.ROBLOSECURITY` cookie into the launcher. To find it, log in at roblox.com in your normal browser, open DevTools (F12) → **Application** → **Cookies** → `https://www.roblox.com`, and copy the `.ROBLOSECURITY` value. The launcher checks the cookie with Roblox and shows your display name, username, avatar, Robux, Premium, friends, followers, join date and user ID.
+
+The cookie is saved encrypted and checked again on every launch. If it has expired, the launcher asks for a new one. **Log Out** deletes it.
+
+### Launcher tabs
+
+| Tab | What it does |
+|---|---|
+| **Play** | Enter a Place ID or paste a game link, check the preview, and press **Play**. Games you join show up under *Recently played*. |
+| **Settings** | Change the app's options: identity, display backend, window size, Chromium patches, performance and extra Chromium flags. Changes are saved to `config.json` and apply on the next start; **Save & restart** applies them straight away. |
+| **Fast Flags** | Override the web player's Fast Flags. Default values are loaded live from Roblox. Search by name or value, flip on/off flags with a switch, edit numbers and text inline, or add a flag by name. Overrides apply the next time you join a game, and **Reset** puts a flag back to Roblox's value. |
+
+The bar at the bottom of the launcher shows debugging info:
+
+- the Chromium version, display backend and WebGPU adapter
+- the active Chromium patches and the identity shown to Roblox
+- the number of Fast Flag overrides
+- the OS, RAM and CPU
+- the app version, Node version and process ID
+
+Hover over an item for more detail.
+
+### Roblox links
 
 | Link | Example |
 |---|---|
+| Website **Play** button | `roblox-player:1+launchmode:play+gameinfo:...+placelauncherurl:...` |
 | Deep link | `roblox://placeId=1818&launchData=...` |
 | App deep link | `roblox://experiences/start?placeId=1818&gameInstanceId=<jobId>` |
-| Join / follow a user | `roblox://userId=156` |
+| Join a friend | `roblox://userId=156` |
 | Private server | `roblox://experiences/start?placeId=1818&linkCode=<code>` (or `accessCode`) |
-| Website "Play" button | `roblox-player:1+launchmode:play+gameinfo:...+placelauncherurl:...` (RequestGame, RequestGameJob, RequestPrivateGame, RequestFollowUser) |
-| Pasted game link | `https://www.roblox.com/games/1818/...` or `.../games/start?placeId=1818` |
+| Game page | `https://www.roblox.com/games/1818/...` |
 
-`roblox://` with nothing after it, `roblox://navigation/...` and `launchmode:app` just open the app. If you aren't logged in yet, the launcher asks for your cookie first and then joins. Only one copy runs. Opening Roblox Web again brings the existing window to the front. A link clicked while it's open goes to that window: if you're in a game, it leaves that game and joins the new one. The app claims this the moment it starts, before the Chromium update check, so even a launch during a Chromium download can't open a second copy.
+A plain `roblox://`, `roblox://navigation/...` or `launchmode:app` link just opens the app. If you aren't logged in yet, the app asks for your cookie first and then joins.
 
-## What happens on launch
+If Roblox Web is already open, opening it again brings its window to the front. A link goes to the open window and switches it to the new game.
 
-1. **Chromium check.** It finds the current *Stable* Chromium release and downloads the matching official Chromium build into `./chromium/` if yours is older. Nothing is installed system-wide. If you're offline, it uses the copy already there.
-2. **Fresh browser.** Chromium starts as an app window with a throwaway profile in `data/profile-*`, which is deleted when you quit (and on the next launch if anything was left behind).
-3. **Launcher.** It asks for your `.ROBLOSECURITY` cookie and checks it with Roblox, then shows your display name, @username, avatar, Robux, Premium, friends, followers, join date and user ID. A saved cookie is re-checked every time; if it has expired, you're asked for a new one.
-4. **Play.** Enter a Place ID (or paste a game link) and press **Play**. The cookie goes into the browser and the window opens `play.roblox.com` with a valid `wasmJoinId`.
+### Fullscreen and the mouse
 
-When started from the app menu, the log of the last run is in `data/roblox-web.log`. You can also start it from a terminal with `node app/main.mjs [link]`.
+- Press **F11** (or use Roblox's settings) to enter or leave fullscreen.
+- **Esc** always goes to the game, so Roblox's Esc menu works in fullscreen.
+- **Alt+Tab** releases the mouse.
 
-Closing the window (X), pressing Ctrl+C in the terminal or killing the process stops everything: Chromium and all its helper processes, and the browser data is wiped.
+## Privacy and your data
 
-## Fresh browser every launch
+### What's kept
 
-Chromium runs with a throwaway profile in `data/profile-*`, and its scratch files (shared-memory fallbacks, the process-singleton socket, crash dumps) go in a private temp dir under the system runtime dir (`$XDG_RUNTIME_DIR/rbxw-*`), pointed at with `TMPDIR`. On exit both are deleted; if a previous run crashed, the leftovers are removed on the next launch. So cookies, cache and history never carry over between sessions — only your encrypted login, preferences, and saved Roblox settings in `data/` persist (see below).
+Everything is kept in the app folder, and all of it is git-ignored:
 
-## Settings carry-over
+| File | What's in it |
+|---|---|
+| `data/session.enc` | Your cookie, encrypted with AES-256-GCM. The key is derived from this machine's `machine-id`, your username and the folder's path, so a copied file can't be decrypted anywhere else. |
+| `data/roblox-storage.json` | Settings that Roblox's web player keeps in browser storage, restored into each fresh profile. |
+| `data/fflags.json` | Your Fast Flag overrides. |
+| `data/prefs.json` | Recently played games. |
+| `data/roblox-web.log` | The log of the last run (when started from the app menu). |
+| `config.json` | App settings that differ from the defaults. |
 
-Because the profile is wiped each launch, the launcher also saves and restores the `localStorage` that `play.roblox.com` keeps, to `data/roblox-storage.json`, the same way the cookie is restored into the fresh profile. Volatile keys (the tab lock, crash markers, device probe) are filtered out so a stale one never carries over, and restored values never overwrite anything the live session already changed.
+If Roblox renews your cookie while you play, the new one is saved.
 
-Note: Roblox's own web client currently keeps truly-local toggles like **Volume** only in the engine's in-memory filesystem (a known Web Play beta limitation), so those are discarded by Roblox at the end of every session on every platform and can't be restored from storage. Account-tied settings such as **Game Language** and **Chat Translation** are stored on your Roblox account and already persist through your login. The carry-over covers everything Roblox keeps in browser storage today, and will pick up in-game settings automatically once Roblox stores them there.
+Roblox's web player currently keeps some in-game settings, such as **Volume**, only in memory, so they reset every session no matter which browser you use. Settings tied to your account, such as language, persist through your login.
 
-## Cookie storage
+### What's wiped
 
-The cookie is saved in `data/session.enc` using AES-256-GCM. The key is derived with scrypt from this machine's `machine-id`, your OS username and this folder's path, so a copied file can't be decrypted somewhere else. On launch the cookie is put into the browser; the launcher then checks it with Roblox. If Roblox rotates the cookie while you play, the new value (set by Roblox's own servers in the browser) is saved. **Log Out** deletes the file.
+Each launch gets a throwaway Chromium profile (`data/profile-*`) and a private temp folder (`$XDG_RUNTIME_DIR/rbxw-*`). Both are deleted when you quit, and anything left behind by a crash is deleted on the next launch.
 
-## Looking like ordinary Chrome
+Closing the window, pressing Ctrl+C or killing the process stops Chromium and all of its helper processes.
 
-Every Roblox API call — checking the cookie, reading your profile, looking up a game — is made by the launcher page *inside* Chromium, with the same origin, TLS and headers as Roblox's own play page. Node only holds the cookie, injects it, and starts games; it never talks to Roblox directly, and your cookie never leaves the browser's own requests.
+### Network
 
-To Roblox the window looks like a normal Google Chrome tab on Windows:
-- The User-Agent, `navigator.userAgent`/`platform`, `navigator.userAgentData` (low and high entropy) and the `Sec-CH-UA-*` headers all say Chrome on Windows, in pages, iframes and workers. The brand list is built with Chromium's own algorithm for a Chrome build of this version, so the GREASE brand and ordering match real Chrome.
-- `navigator.webdriver` is `false` (via `--disable-blink-features=AutomationControlled`), and no automation or unusual feature flags are exposed — WebGPU runs without experimental extensions, `SharedArrayBuffer` comes from Roblox's own cross-origin isolation rather than a flag, and the DevTools channel uses a pipe (not a visible debugging port).
-- `navigator.platform` inside Web Workers is forced to `Win32` by a Chromium byte-patch (it's a compile-time constant on Linux that can't be set through DevTools; see the `workerPlatform` patch (`spoofWindows`) in `app/patch.mjs`).
+- **Your cookie and Roblox.** Your cookie is only sent to Roblox, in the browser's own requests. Every Roblox request (checking your login, loading your profile, looking up games) is made from inside Chromium. Node never contacts Roblox itself.
+- **Chromium's own traffic.** Chromium's background requests are turned off:
+  - spellcheck dictionary downloads
+  - network time requests
+  - Google's "AI mode" check
+  - search-engine preconnects
+  - translate, optimisation hints and autofill
 
-Residual tell: the WebGL/WebGPU GPU renderer string still reflects the real Linux/Vulkan driver, which a site that deeply fingerprints the GPU could notice. Roblox gates Web Play on the User-Agent/OS, not the GPU string, so this doesn't affect access. Turn all of this off with `"spoofWindows": false`.
+  As a safety net, Chromium's update and telemetry hosts can't be looked up at all.
+- **The update check.** Apart from Roblox, the only request is the app's own check for a new Chromium release.
 
-## Notes
+### Outside the folder
 
-- Roblox only officially allows Web Play in Chrome on Windows, macOS and Android, so by default the app presents as Chrome on Windows (see *Looking like ordinary Chrome* above).
-- Your account still has to have Web Play access from Roblox's rollout.
-- **Full speed in the background.** Chromium normally slows down pages that are minimized, unfocused or covered. The app turns that off (`--disable-renderer-backgrounding`, `--disable-backgrounding-occluded-windows`, `--disable-background-timer-throttling`), so the game keeps running smoothly on a second monitor or behind other windows. Set `"keepRunningInBackground": false` to go back to Chromium's default.
-- **No background traffic.** Chromium only talks to Roblox: there's no spellcheck dictionary download, no time requests to Google, no Google "AI mode" check and no warm-up connection to the default search engine. Those are turned off with feature flags plus settings written into each fresh profile (spellcheck off, "Preload pages" off). As a safety net, Chromium's own download/update/telemetry hosts can't be looked up at all (`--host-resolver-rules`). Roblox's pages are unaffected. The only other request the app makes is its own Chromium update check, from Node, not the browser.
-- **Lighter memory use.** The back-forward cache is off (the app has no Back button, so an old 2–3 GB game page is never kept in memory after you switch games), and so is Chromium's idle pre-started "spare" page process.
-- **WebGPU is required.** On launch the app checks for a working hardware WebGPU adapter. If WebGPU is missing, returns no adapter, or only a software renderer (SwiftShader/llvmpipe) is available, the launcher shows a full-screen error that can't be dismissed and won't continue — update your GPU drivers (and on Linux make sure Vulkan works), then start it again. Every game join always includes a valid `wasmJoinId`.
-- **Window title and icon** are set by the app, not by changing Roblox's pages. On X11 (the default) a small built-in X11 client (`app/x11.mjs`) sets the window title (`Roblox Web | <game>`) and the icon at 16–128 px, and puts them back whenever Chromium overwrites them — so Roblox's own pages are never touched. Chromium runs through X11/XWayland by default (`"linuxDisplay": "x11"`) because native-Wayland Chromium gives its window no icon at all; under `"linuxDisplay": "wayland"` only the title is set (via a tiny title-only page script) and the icon is left to the desktop.
-- **Chromium patches.** No setting turns off Chromium's own notices or its Esc handling, so the app patches the downloaded Chromium (`app/patch.mjs`). Each patch changes a few bytes and has its own option in `config.json`:
-  - `patchPointerLockNotice`: no "To show your cursor, press Esc" notice when Roblox locks the mouse (on every right-click). One byte in `PointerLockController::LockPointer` turns the "locked, show notice" state into Chromium's existing "silent lock" state.
-  - `patchFullscreenNotice`: no "Press Esc to exit full screen" or any other fullscreen notice. `ExclusiveAccessManager::GetExclusiveAccessExitBubbleType` always answers "no notice". Entering and leaving fullscreen work as normal.
-  - `patchEscapeKey`: Esc goes to the game, so Roblox's Esc menu works in fullscreen. `ExclusiveAccessManager::HandleUserKeyEvent` no longer uses Esc to leave fullscreen or release the mouse. Leave fullscreen from Roblox's settings or with F11; Alt+Tab releases the mouse.
+`install.sh` changes only two things outside the folder, both where Linux desktops look for app registrations:
 
-  The patcher finds each function by name, using the symbol table that Chromium's snapshot builds include. It only patches when the code looks exactly as expected, and it runs again after every Chromium update. If a future build doesn't match, that patch is skipped, Chromium keeps its normal behaviour for it, and the log says so. Setting an option to `false` undoes that patch.
+- `~/.local/share/applications/roblox-web.desktop`, a symlink to `./roblox-web.desktop`
+- `~/.config/mimeapps.list`, which gets the `x-scheme-handler/roblox` and `x-scheme-handler/roblox-player` lines
 
-## Launcher tabs
+`uninstall.sh` removes both.
 
-- **Play:** log in, look up a game, and join it.
-- **Settings:** edit the app's options (identity, display backend, window size, Chromium patches, performance, extra Chromium flags). They're saved to `config.json` and apply the next time Roblox Web starts; **Save & restart** relaunches it straight away. Values are checked before saving, and only settings that differ from the defaults are written.
-- **Fast Flags:** override the web player's Fast Flags. The list and default values are loaded live from Roblox (`clientsettingscdn.roblox.com`, the same `…WebClientApp` list the web player uses). Search by name or value, flip true/false flags with a switch, edit numbers and strings inline, or add a flag by name. Overrides are saved to `data/fflags.json` and merged into Roblox's flag response the next time you join a game. **Reset** on a flag goes back to Roblox's value.
+## How it works
 
-The bar at the bottom shows debugging info: the Chromium version and revision, display backend, WebGPU adapter, how many Chromium patches are active (hover for the list), the identity shown to Roblox, the number of Fast Flag overrides, the OS and RAM (hover for the CPU), and the app version, Node version and process ID (hover for the current profile).
+### Chromium
 
-## config.json (optional)
+On every start the app looks up the current **Stable** Chromium release. If the official Chromium build it has in `./chromium/` is older, it downloads the matching one. If you're offline, it uses the copy it already has. Chromium starts as an app window (`--app`) and is controlled over a DevTools pipe; no debugging port is opened.
+
+The launcher is served inside that window at `play.roblox.com/__rbxweb/`. That address only works for the launcher; Roblox's own pages get a normal 404 there.
+
+### Looking like Chrome on Windows
+
+Roblox only offers Web Play in Chrome on Windows, macOS and Android, so the app presents itself as Google Chrome on Windows:
+
+- **User-Agent and client hints.** Every identity value reports Chrome on Windows: the User-Agent header, `navigator.userAgent`, `navigator.platform`, `navigator.userAgentData` and the `Sec-CH-UA-*` headers. This holds in pages, iframes and workers. The brand list is generated with Chromium's own algorithm, so it matches real Chrome for that version.
+- **No automation signs.** `navigator.webdriver` is `false`. Web pages can't see any automation or experimental flag.
+- **Workers.** A Chromium patch makes `navigator.platform` inside Web Workers say `Win32`.
+
+The GPU name that WebGL and WebGPU report is still the real Linux driver. Roblox doesn't use it to decide who can play.
+
+Turn the identity off with `"spoofWindows": false`.
+
+### Chromium patches
+
+No Chromium setting removes its on-screen notices or changes what Esc does, so the app patches a few bytes in the downloaded Chromium (`app/patch.mjs`). Each patch has its own option:
+
+| Option | Effect |
+|---|---|
+| `patchPointerLockNotice` | No "To show your cursor, press Esc" notice when Roblox locks the mouse. |
+| `patchFullscreenNotice` | No "Press Esc to exit full screen" notice. |
+| `patchEscapeKey` | Esc goes to the game instead of leaving fullscreen or releasing the mouse. |
+| `spoofWindows` | Also patches `navigator.platform` in Web Workers to `Win32`. |
+
+How patching works:
+
+- The patcher finds each function by name in the symbol table that official Chromium snapshot builds include.
+- It patches a function only if the code is exactly what it expects, and it runs again after every Chromium update.
+- If a new build doesn't match, that patch is skipped, Chromium keeps its normal behaviour, and the log says so.
+- Turning an option off undoes its patch.
+
+### Window title and icon
+
+On X11, which is the default and also works under Wayland through XWayland, a small built-in X11 client sets the window title and a sharp icon. It sets them again whenever Chromium overwrites them, so Roblox's pages are never changed.
+
+Native Wayland Chromium (`"linuxDisplay": "wayland"`) can't show a window icon, so in that mode only the title is set.
+
+### Performance
+
+- **Background throttling is off.** These flags keep the game at full speed when the window isn't in front:
+  - `--disable-renderer-backgrounding`
+  - `--disable-backgrounding-occluded-windows`
+  - `--disable-background-timer-throttling`
+- **Memory.** The back-forward cache is off, so an old game page (2–3 GB) is never kept in memory after you switch games. Chromium's idle "spare" page process is off too.
+- **GPU.** The GPU blocklist is ignored, GPU rasterization and zero-copy are on, and on X11 Chromium uses Vulkan.
+
+### WebGPU
+
+The launcher checks for a hardware WebGPU adapter before anything else. If there's none, or only a software renderer (SwiftShader or llvmpipe) is available, it shows a full-screen error that can't be dismissed. Every game join includes a valid `wasmJoinId`.
+
+## config.json
+
+You can change every option from the **Settings** tab, or by editing `config.json` in the app folder. The file is optional and only needs the settings you change. These are the defaults:
 
 ```json
 {
@@ -119,25 +221,40 @@ The bar at the bottom shows debugging info: the Chromium version and revision, d
 }
 ```
 
-Set `RBXWEB_DEBUG=1` to see Chromium's logs and the DevTools traffic.
+| Option | Meaning |
+|---|---|
+| `spoofWindows` | Present as Chrome on Windows (see above). |
+| `linuxDisplay` | `x11` (X11/XWayland, with icon and title) or `wayland` (native Wayland). |
+| `patchPointerLockNotice`, `patchFullscreenNotice`, `patchEscapeKey` | The Chromium patches (see above). |
+| `enableUnsafeWebGpu` | Expose experimental WebGPU features. Not needed, and visible to pages. |
+| `keepRunningInBackground` | Full speed when the window is in the background. |
+| `windowWidth`, `windowHeight` | Starting window size. |
+| `extraChromiumFlags` | Extra Chromium command-line flags, each starting with `--`. |
 
-## Layout
+## Troubleshooting
+
+- **"WebGPU is required".** Update your GPU drivers and make sure Vulkan works (`vulkaninfo --summary`). The bottom bar of the launcher shows which adapter Chromium found.
+- **The app won't start, or does nothing.** Look at `data/roblox-web.log`, or run `node app/main.mjs` in a terminal. Set `RBXWEB_DEBUG=1` to also see Chromium's logs and the DevTools traffic.
+- **No window icon.** Use `"linuxDisplay": "x11"`, the default.
+- **Roblox says Web Play isn't available.** Your account may not be in Roblox's rollout yet.
+
+## Project layout
 
 ```
-install.sh          register the app + download Chromium
-uninstall.sh        undo everything install.sh did, delete downloads and data
-app/main.mjs        lifecycle, DevTools pipe, launcher API, single instance, data wiping
+install.sh          register the app and download Chromium
+uninstall.sh        undo install.sh, delete downloads and data
+app/main.mjs        lifecycle, launcher API, single instance, data wiping
+app/cdp.mjs         DevTools protocol client over the pipe
+app/chromium.mjs    Chromium download and update
+app/browser.mjs     Chromium command line and the Chrome-on-Windows identity
+app/patch.mjs       Chromium patches
+app/x11.mjs         window title and icon (minimal X11 client)
 app/uri.mjs         roblox:// / roblox-player: / roblox.com link parsing
-app/desktop.mjs     app-menu entry + link-handler registration (used by the scripts)
-app/patch.mjs       Chromium patches (pointer-lock notice, fullscreen notice, Esc key)
-app/x11.mjs         sharp window icon + raising the window (minimal X11 client)
-app/chromium.mjs    local Chromium download / update
+app/roblox.mjs      cookie normalising and the join-link builder
 app/vault.mjs       encrypted cookie storage
-app/browser.mjs     Chromium command line + the "Chrome on Windows" identity
-app/roblox.mjs      cookie normalising + wasmJoinId join-link builder
-app/ui/             launcher page (served inside the app window)
-assets/icon.svg     app logo (icon.png = the same logo, embedded as the window icon)
+app/desktop.mjs     app-menu entry and link-handler registration
+app/ui/             the launcher page
+assets/             app logo (SVG and PNG)
 chromium/           downloaded Chromium (git-ignored)
-data/               encrypted session, prefs, logs, temporary profiles (git-ignored)
-roblox-web.desktop  generated by install.sh (git-ignored)
+data/               login, settings, logs and temporary profiles (git-ignored)
 ```
