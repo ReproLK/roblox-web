@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { ensureChromium } from './chromium.mjs';
+import { checkChromium, installChromium } from './chromium.mjs';
 import { PATCHES } from './patch.mjs';
 import { startWindowManager } from './x11.mjs';
 import { CDP } from './cdp.mjs';
@@ -195,6 +195,8 @@ let shuttingDown = false;
 let mainSession = null;             // DevTools session of the app window's page
 let mainTargetId = null;
 let pendingLaunch = null;           // parsed roblox link waiting to be joined
+let pendingLink = null;             // ...and the link itself, carried over if the app restarts
+let chromiumUpdate = null;          // background Chromium update: { status, version, got, total, deferred, error }
 let windowManager = null;           // X11 helper: window title/icon + raising the window
 let useX11 = false;
 let candidateCookie = null;         // a cookie the user just entered, not yet confirmed by Roblox
@@ -436,10 +438,23 @@ async function handleApi(route, method, body) {
       else log(`WARNING: WebGPU is OFF (${body?.error ?? 'unknown'}). Try setting "linuxDisplay" to "wayland" (or "x11") in config.json.`);
       return { ok: true };
 
+    case 'update':
+      return chromiumUpdate ?? {};
+
+    case 'update-skip':
+      // Keep using the installed build this session; the download carries on and the new build is
+      // used from the next launch.
+      if (chromiumUpdate && chromiumUpdate.status !== 'ready') {
+        chromiumUpdate.deferred = true;
+        log('Chromium update skipped for this session; it will be used from the next launch.');
+      }
+      return { ok: true };
+
     case 'pending': {
       // A roblox:// / roblox-player: link opened the app: the launcher joins it once logged in.
       const launch = pendingLaunch;
       pendingLaunch = null;
+      pendingLink = null;
       return launch && !launch.open ? { launch } : {};
     }
 
@@ -478,9 +493,9 @@ function startJoin(launch, place) {
 
 // Relaunch the app (used after changing settings): start a new copy that waits for this one to
 // release the single-instance socket, then shut this one down.
-function restartApp() {
+function restartApp(link = null) {
   try {
-    spawn(process.execPath, [path.join(ROOT, 'app', 'main.mjs')], {
+    spawn(process.execPath, [path.join(ROOT, 'app', 'main.mjs'), ...(link ? [link] : [])], {
       detached: true,
       stdio: 'ignore',
       env: { ...process.env, RBXWEB_RESTART: '1' },
@@ -539,6 +554,7 @@ function queueLaunch(link) {
   if (link && !launch) log(`Ignoring unrecognised link: ${link}`);
   if (launch && !launch.open) {
     pendingLaunch = launch;
+    pendingLink = link;
     log(`Opened by link: ${describeLaunch(launch)}`);
   }
   return launch;
@@ -794,7 +810,23 @@ async function main() {
   }
   logToFileIfNoTerminal();
   console.log('\n  ROBLOX WEB  ·  standalone Web Play\n');
-  chromiumInfo = await ensureChromium(path.join(ROOT, 'chromium'));
+  const chromiumDir = path.join(ROOT, 'chromium');
+  const { installed, update } = await checkChromium(chromiumDir);
+  chromiumInfo = installed;
+  if (update && (!installed || PREPARE_ONLY)) {
+    // Nothing to start yet (or ./install.sh): download now. With no window to show progress in,
+    // a desktop notification says what's happening.
+    if (!installed && !PREPARE_ONLY) notify('Downloading Chromium (about 250 MB). Roblox Web opens when it is done.');
+    try {
+      chromiumInfo = await installChromium(chromiumDir, update);
+    } catch (e) {
+      if (!installed) throw e;
+      log(`Update failed (${e.message}); using installed r${installed.revision}.`);
+    }
+  } else if (update) {
+    // Start straight away on the installed build; the launcher shows the update's progress.
+    chromiumUpdate = { status: 'downloading', version: update.version, got: 0, total: 0, deferred: false };
+  }
   applyChromiumPatches();
   if (PREPARE_ONLY) process.exit(0);
 
@@ -876,6 +908,38 @@ async function main() {
   setInterval(saveRobloxStorage, 25_000).unref();
 
   log(`Chromium ${chromiumInfo.version} started with a fresh profile. Close the window to quit.`);
+  if (chromiumUpdate) runChromiumUpdate(chromiumDir, update);
+}
+
+// Downloads the new Chromium while the app runs on the old one, then restarts into it (unless the
+// user chose to continue without updating; then it's used from the next launch).
+async function runChromiumUpdate(dir, target) {
+  try {
+    await installChromium(dir, target, (p) => {
+      if (p.stage === 'extract') chromiumUpdate.status = 'extracting';
+      else Object.assign(chromiumUpdate, { status: 'downloading', got: p.got, total: p.total });
+    });
+  } catch (e) {
+    Object.assign(chromiumUpdate, { status: 'failed', error: e.message });
+    log(`Chromium update failed (${e.message}); keeping r${chromiumInfo.revision}.`);
+    return;
+  }
+  if (shuttingDown) return;
+  if (chromiumUpdate.deferred) {
+    chromiumUpdate.status = 'ready';
+    log('New Chromium downloaded; it will be used from the next launch.');
+    return;
+  }
+  chromiumUpdate.status = 'ready';
+  log('Restarting into the new Chromium.');
+  setTimeout(() => restartApp(pendingLink), 1500);
+}
+
+function notify(text) {
+  try {
+    spawn('notify-send', ['-a', 'Roblox Web', '-i', path.join(ROOT, 'assets', 'icon.png'), 'Roblox Web', text], { stdio: 'ignore', detached: true })
+      .on('error', () => {}).unref();
+  } catch {}
 }
 
 main().catch((e) => {

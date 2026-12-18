@@ -38,6 +38,18 @@
       </div>
     </section>
 
+    <!-- Chromium update (downloads in the background, then the app restarts into it) -->
+    <section id="view-update" class="view center" hidden>
+      <div class="update-card">
+        <img src="/__rbxweb/assets/icon.svg" alt="" class="update-logo">
+        <h1>Updating Chromium</h1>
+        <p id="update-msg" class="muted">Downloading the latest Chromium…</p>
+        <div class="progress"><div id="update-bar" class="progress-bar"></div></div>
+        <p id="update-detail" class="muted small"></p>
+        <button id="update-skip" class="btn btn-secondary btn-sm" type="button">Continue without updating</button>
+      </div>
+    </section>
+
     <!-- Loading -->
     <section id="view-loading" class="view center">
       <div class="spinner"></div>

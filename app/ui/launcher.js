@@ -87,7 +87,7 @@
   const userForApp = (u) => u && { id: u.id, name: u.name, displayName: u.displayName };
 
   // Views: the Play tab shows loading/signin/home; Settings and Fast Flags have their own.
-  const VIEWS = ['nogpu', 'loading', 'signin', 'home', 'settings', 'fflags'];
+  const VIEWS = ['update', 'nogpu', 'loading', 'signin', 'home', 'settings', 'fflags'];
   const PLAY_VIEWS = ['loading', 'signin', 'home'];
   let activeTab = 'play';
   let playView = 'loading';
@@ -551,8 +551,47 @@
     set('dbg-app', d.app ? `App ${d.app} · Node ${d.node} · PID ${d.pid}` : '', d.profile ? `Profile ${d.profile}` : '');
   }
 
+  // ---------------- Chromium update
+  // The app starts on the installed Chromium while a newer one downloads. Wait here until it's
+  // ready (the app then restarts into it on its own), it fails, or the user skips it (it's then
+  // used from the next launch).
+  async function waitForChromiumUpdate() {
+    let u = await api('update').catch(() => ({}));
+    if (!u.status || u.deferred || u.status === 'failed') return;
+    show('update');
+    const mb = (n) => (n / 1048576).toFixed(0);
+    let skipped = false;
+    $('update-skip').onclick = () => { skipped = true; api('update-skip', {}).catch(() => {}); };
+    while (!skipped) {
+      const target = u.version ? `Chromium ${u.version}` : 'the latest Chromium';
+      const bar = $('update-bar'), track = bar.parentElement;
+      if (u.status === 'downloading') {
+        const pct = u.total ? Math.min(100, (u.got / u.total) * 100) : 0;
+        $('update-msg').textContent = `Downloading ${target}…`;
+        $('update-detail').textContent = u.total ? `${mb(u.got)} / ${mb(u.total)} MB · ${pct.toFixed(0)}%` : u.got ? `${mb(u.got)} MB` : '';
+        track.classList.toggle('indeterminate', !u.total);
+        bar.style.width = u.total ? `${pct}%` : '';
+      } else if (u.status === 'extracting') {
+        $('update-msg').textContent = `Installing ${target}…`;
+        $('update-detail').textContent = '';
+        track.classList.add('indeterminate');
+        bar.style.width = '';
+      } else if (u.status === 'ready') {
+        $('update-msg').textContent = 'Update installed. Restarting Roblox Web…';
+        $('update-detail').textContent = '';
+        $('update-skip').hidden = true;
+        track.classList.remove('indeterminate');
+        bar.style.width = '100%';
+        return new Promise(() => {}); // the app restarts into the new build
+      } else return; // failed: carry on with the installed build
+      await new Promise((r) => setTimeout(r, 400));
+      u = await api('update').catch(() => u);
+    }
+  }
+
   // ---------------- boot
   (async () => {
+    await waitForChromiumUpdate();
     // WebGPU is mandatory: if it's missing, show the blocking screen and never continue.
     if (!(await requireWebGPU())) return;
     $('nav').hidden = false;

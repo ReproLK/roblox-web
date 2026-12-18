@@ -2,10 +2,12 @@
 // Source: official Chromium snapshot builds (commondatastorage.googleapis.com/chromium-browser-snapshots),
 // pinned to the newest snapshot at or below the current *Stable* Chromium release, so it only
 // re-downloads when a new stable Chromium ships instead of on every commit.
+// When a build is already installed, the app starts on it and downloads the update in the
+// background (showing progress in the launcher), then restarts into the new build.
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 
 const SNAP_PLATFORM = 'Linux_x64';
@@ -49,8 +51,12 @@ async function listRevisions(prefix) {
   return revs;
 }
 
-/** Newest snapshot revision <= the current stable branch position. */
-async function resolveTarget() {
+/**
+ * Newest snapshot revision <= the current stable branch position.
+ * Only when there is no Chromium at all (first install) and the stable release can't be found
+ * does it fall back to the newest snapshot: an existing build is never replaced by an unreleased one.
+ */
+async function resolveTarget({ allowSnapshot }) {
   try {
     const [rel] = await getJson(DASH);
     const pos = rel.chromium_main_branch_position;
@@ -65,7 +71,9 @@ async function resolveTarget() {
         }
       }
     }
+    throw new Error(`no snapshot build found for stable ${rel.version}`);
   } catch (e) {
+    if (!allowSnapshot) throw new Error(`could not find the current stable release: ${e.message}`);
     log('Could not resolve stable release, falling back to latest snapshot:', e.message);
   }
   const r = await fetch(`${SNAP_BASE}/${SNAP_PLATFORM}/LAST_CHANGE`, { signal: AbortSignal.timeout(15000) });
@@ -75,7 +83,7 @@ async function resolveTarget() {
 
 function fmtMB(n) { return (n / 1048576).toFixed(1) + ' MB'; }
 
-async function download(url, dest) {
+async function download(url, dest, onProgress) {
   const r = await fetch(url);
   if (!r.ok) throw new Error(`Download failed: HTTP ${r.status}`);
   const total = Number(r.headers.get('content-length')) || 0;
@@ -89,6 +97,7 @@ async function download(url, dest) {
       const now = Date.now();
       if (now - lastPrint > 250) {
         lastPrint = now;
+        onProgress?.({ stage: 'download', got, total });
         const pct = total ? ` ${((got / total) * 100).toFixed(0)}%` : '';
         const line = `[chromium] Downloading ${fmtMB(got)}${total ? ' / ' + fmtMB(total) : ''}${pct}`;
         if (tty) process.stdout.write('\r' + line + '   ');
@@ -103,12 +112,19 @@ async function download(url, dest) {
   log(`Downloaded ${fmtMB(got)}`);
 }
 
-function extract(zip, dir) {
-  let r = spawnSync('unzip', ['-q', '-o', zip, '-d', dir], { stdio: 'inherit' });
-  if (r.error || r.status !== 0) {
+// Runs without blocking, so the app (and its update screen) stays responsive while unpacking.
+function run(cmd, args) {
+  return new Promise((resolve) => {
+    const p = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'inherit'] });
+    p.on('error', () => resolve(false));
+    p.on('exit', (code) => resolve(code === 0));
+  });
+}
+
+async function extract(zip, dir) {
+  if (!(await run('unzip', ['-q', '-o', zip, '-d', dir]))) {
     // Fallback: python's zipfile, then restore exec bits.
-    r = spawnSync('python3', ['-I', '-m', 'zipfile', '-e', zip, dir], { stdio: 'inherit' });
-    if (r.error || r.status !== 0) throw new Error('Could not extract Chromium (need `unzip` or `python3`)');
+    if (!(await run('python3', ['-I', '-m', 'zipfile', '-e', zip, dir]))) throw new Error('Could not extract Chromium (need `unzip` or `python3`)');
     for (const f of ['chrome', 'chrome_crashpad_handler', 'chrome_sandbox', 'chrome-wrapper', 'xdg-mime', 'xdg-settings']) {
       try { fs.chmodSync(path.join(dir, SNAP_DIR, f), 0o755); } catch {}
     }
@@ -120,59 +136,76 @@ function binaryFor(baseDir, revision) {
 }
 
 /**
- * Ensures the newest Chromium is present locally. Returns { binary, revision, version }.
+ * Looks at the local Chromium and checks for the current stable one, without downloading.
+ * Returns { installed, update }:
+ *   installed  the usable local build ({ binary, revision, version, ... }) or null
+ *   update     the build to download ({ revision, version, channel }) or null when up to date
  * Works offline as long as some build was downloaded before.
  */
-export async function ensureChromium(baseDir) {
+export async function checkChromium(baseDir) {
   if (process.platform !== 'linux' || process.arch !== 'x64') {
     throw new Error(`Only linux x64 is supported (this is ${process.platform}/${process.arch})`);
   }
   await fsp.mkdir(baseDir, { recursive: true });
   const stateFile = path.join(baseDir, 'installed.json');
-  let installed = null;
-  try { installed = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
-  const installedOk = installed && fs.existsSync(binaryFor(baseDir, installed.revision));
+  let state = null;
+  try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
+  const installed = state && fs.existsSync(binaryFor(baseDir, state.revision))
+    ? { binary: binaryFor(baseDir, state.revision), ...state } : null;
+
+  // Nothing is running yet: clear out older builds (kept until now in case they were running
+  // while an update downloaded) and leftovers of an interrupted download or extract.
+  for (const d of await fsp.readdir(baseDir)) {
+    if ((/^\d+$/.test(d) && d !== String(state?.revision)) || /^download-\d+\.zip$|^\.extract-\d+$/.test(d)) {
+      await fsp.rm(path.join(baseDir, d), { recursive: true, force: true }).catch(() => {});
+    }
+  }
 
   log('Checking for the newest Chromium...');
   let target;
   try {
-    target = await resolveTarget();
+    target = await resolveTarget({ allowSnapshot: !installed });
   } catch (e) {
-    if (installedOk) {
-      log(`Update check failed (${e.message}); using installed r${installed.revision}.`);
-      return { binary: binaryFor(baseDir, installed.revision), ...installed };
-    }
-    throw e;
+    if (!installed) throw e;
+    log(`Update check failed (${e.message}); using installed r${installed.revision}.`);
+    return { installed, update: null };
   }
 
-  if (installedOk && installed.revision >= target.revision) {
+  // Up to date only when it is exactly the build for the current stable release: a different
+  // revision (including a newer, unreleased snapshot from an older version of this app) is replaced.
+  if (installed && installed.revision === target.revision) {
     // Remember the Chrome Stable version this build corresponds to (the snapshot binary itself
     // reports x.y.z.0); the app uses it for the browser's reported full version.
-    if (target.version && installed.revision === target.revision && installed.stableVersion !== target.version) {
+    if (target.version && installed.stableVersion !== target.version) {
       installed.stableVersion = target.version;
-      try { fs.writeFileSync(stateFile, JSON.stringify(installed, null, 2)); } catch {}
+      try { fs.writeFileSync(stateFile, JSON.stringify({ ...state, stableVersion: target.version }, null, 2)); } catch {}
     }
     log(`Up to date: Chromium ${installed.stableVersion ?? installed.version ?? ''} (r${installed.revision})`);
-    return { binary: binaryFor(baseDir, installed.revision), ...installed };
+    return { installed, update: null };
   }
+  return { installed, update: target };
+}
 
-  log(`${installedOk ? 'Updating' : 'Installing'} Chromium ${target.version ?? ''} (r${target.revision}) into ${baseDir}`);
+/**
+ * Downloads and unpacks `target` (from checkChromium) and makes it the installed build.
+ * The previous build stays on disk (it may be running) and is removed on the next launch.
+ * onProgress({ stage: 'download' | 'extract', got, total }) reports progress.
+ */
+export async function installChromium(baseDir, target, onProgress) {
+  log(`Downloading Chromium ${target.version ?? ''} (r${target.revision}) into ${baseDir}`);
   const zip = path.join(baseDir, `download-${target.revision}.zip`);
   const tmpDir = path.join(baseDir, `.extract-${target.revision}`);
   const finalDir = path.join(baseDir, String(target.revision));
   try {
-    await download(`${SNAP_BASE}/${SNAP_PLATFORM}/${target.revision}/${SNAP_ZIP}`, zip);
+    await download(`${SNAP_BASE}/${SNAP_PLATFORM}/${target.revision}/${SNAP_ZIP}`, zip, onProgress);
     await fsp.rm(tmpDir, { recursive: true, force: true });
     log('Extracting...');
-    extract(zip, tmpDir);
+    onProgress?.({ stage: 'extract' });
+    await extract(zip, tmpDir);
     await fsp.rm(finalDir, { recursive: true, force: true });
     await fsp.rename(tmpDir, finalDir);
   } catch (e) {
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    if (installedOk) {
-      log(`Update failed (${e.message}); using installed r${installed.revision}.`);
-      return { binary: binaryFor(baseDir, installed.revision), ...installed };
-    }
     throw e;
   } finally {
     await fsp.rm(zip, { force: true }).catch(() => {});
@@ -185,14 +218,20 @@ export async function ensureChromium(baseDir) {
   if (m) version = m[1];
 
   const state = { revision: target.revision, version, stableVersion: target.version ?? null, channel: target.channel, installedAt: new Date().toISOString() };
-  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
-
-  // Remove older builds.
-  for (const d of await fsp.readdir(baseDir)) {
-    if (/^\d+$/.test(d) && d !== String(target.revision)) {
-      await fsp.rm(path.join(baseDir, d), { recursive: true, force: true }).catch(() => {});
-    }
-  }
+  fs.writeFileSync(path.join(baseDir, 'installed.json'), JSON.stringify(state, null, 2));
   log(`Ready: Chromium ${version} (r${target.revision})`);
   return { binary: binaryFor(baseDir, target.revision), ...state };
+}
+
+/** Check, and download straight away if needed (first install, and ./install.sh). */
+export async function ensureChromium(baseDir) {
+  const { installed, update } = await checkChromium(baseDir);
+  if (!update) return installed;
+  try {
+    return await installChromium(baseDir, update);
+  } catch (e) {
+    if (!installed) throw e;
+    log(`Update failed (${e.message}); using installed r${installed.revision}.`);
+    return installed;
+  }
 }

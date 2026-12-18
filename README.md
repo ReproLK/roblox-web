@@ -149,7 +149,13 @@ Closing the window, pressing Ctrl+C or killing the process stops Chromium and al
 
 ### Chromium
 
-On every start the app looks up the current **Stable** Chromium release. If the official Chromium build it has in `./chromium/` is older, it downloads the matching one. If you're offline, it uses the copy it already has. Chromium starts as an app window (`--app`) and is controlled over a DevTools pipe; no debugging port is opened.
+On every start the app looks up the current **Stable** Chromium release and checks that `./chromium/` has the official Chromium build for it.
+
+- **When an update is available,** the app still opens straight away on the build it has. The launcher shows an **Updating Chromium** screen with a progress bar while the new build downloads, then the app restarts into it. **Continue without updating** lets you play now; the new build is then used from the next launch.
+- **If the update check fails** (for example, you're offline or Google's release service doesn't answer), the app uses the build it already has. It never swaps in an unreleased Chromium.
+- **On the very first start without any Chromium,** there's no window to show progress in yet, so a desktop notification says Chromium is downloading.
+
+Chromium starts as an app window (`--app`) and is controlled over a DevTools pipe; no debugging port is opened.
 
 The launcher is served inside that window at `play.roblox.com/__rbxweb/`. That address only works for the launcher; Roblox's own pages get a normal 404 there.
 
